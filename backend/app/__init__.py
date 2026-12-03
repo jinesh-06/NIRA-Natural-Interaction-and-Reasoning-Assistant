@@ -1,0 +1,2 @@
+"""NIRA backend application package."""
+

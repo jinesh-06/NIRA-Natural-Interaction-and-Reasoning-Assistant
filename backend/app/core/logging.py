@@ -93,6 +93,9 @@ def configure_logging(
 
     if existing_handler is not None and not force:
         root_logger.setLevel(level)
+        existing_handler.setLevel(level)
+        for uvicorn_logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            logging.getLogger(uvicorn_logger_name).setLevel(level)
         return logging.getLogger("nira")
 
     if existing_handler is not None and force:

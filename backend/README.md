@@ -28,12 +28,15 @@ backend/
 │   │   └── error.py         # Standardized error response schemas
 │   └── services/
 │       └── assistant_service.py # Assistant state coordination service
+├── docs/
+│   └── mobile_integration.md # Android / mobile API integration guide
 ├── tests/
 │   ├── test_assistant.py    # Assistant ON/OFF API and state isolation tests
 │   ├── test_config.py       # Settings and environment override tests
 │   ├── test_database.py     # Models, relationships, session, and migration tests
 │   ├── test_exceptions.py   # Global exception handler tests
 │   ├── test_health.py       # Health endpoint tests
+│   ├── test_integration.py  # End-to-end backend integration tests
 │   └── test_logging.py      # Centralized logging and redaction tests
 ├── .env.example             # Example environment configuration
 ├── .python-version
@@ -123,3 +126,7 @@ All assistant routes are mounted under `NIRA_API_PREFIX` (default `/api/v1`):
    - Execute `POST /api/v1/assistant/activate` to switch the state to `active`.
    - Execute `GET /api/v1/assistant/status` again to verify `is_active: true`.
    - Execute `POST /api/v1/assistant/deactivate` to return to `inactive`.
+
+## Mobile Integration
+
+See [docs/mobile_integration.md](docs/mobile_integration.md) for Android base URL setup (`10.0.2.2` for emulator, reachable LAN IP for physical devices), request headers, example payloads, error formats, and connection troubleshooting.

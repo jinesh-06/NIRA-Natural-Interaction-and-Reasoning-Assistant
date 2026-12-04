@@ -1,9 +1,9 @@
 """Health check endpoint."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 
 router = APIRouter(tags=["health"])
 
@@ -18,13 +18,11 @@ class HealthStatus(BaseModel):
 
 
 @router.get("/health", response_model=HealthStatus, summary="Health check")
-def health_check() -> HealthStatus:
-    """Return basic service liveness and configuration metadata."""
-    settings = get_settings()
+def health_check(settings: Settings = Depends(get_settings)) -> HealthStatus:
+    """Return basic service liveness and non-sensitive application metadata."""
     return HealthStatus(
         status="ok",
         app=settings.app_name,
         version=settings.app_version,
         environment=settings.environment,
     )
-

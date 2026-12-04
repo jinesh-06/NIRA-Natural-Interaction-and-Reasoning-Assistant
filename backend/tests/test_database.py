@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings, get_settings
+from app.core.config import get_settings
 from app.core.logging import redact_sensitive_text
 from app.database.base import Base
 from app.database.models import CallRecord, Caller, Conversation, User

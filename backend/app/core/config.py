@@ -1,0 +1,84 @@
+"""Application configuration settings loaded from environment variables."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+ENV_FILE_PATH = BACKEND_DIR / ".env"
+
+
+class Settings(BaseSettings):
+    """Centralized runtime configuration for the NIRA backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILE_PATH,
+        env_file_encoding="utf-8",
+        env_prefix="NIRA_",
+        case_sensitive=False,
+        populate_by_name=True,
+        extra="ignore",
+    )
+
+    # Application
+    app_name: str = "NIRA"
+    app_version: str = "0.1.0"
+    environment: str = Field(
+        default="development",
+        validation_alias=AliasChoices("NIRA_ENV", "NIRA_ENVIRONMENT"),
+    )
+    debug: bool = False
+    log_level: str | None = None
+    api_prefix: str = "/api/v1"
+
+    # Database
+    database_url: SecretStr | None = None
+    db_echo: bool = False
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
+    db_pool_pre_ping: bool = True
+
+    # Future integrations (optional; left unset until implemented)
+    ai_provider: str | None = None
+    ai_api_key: SecretStr | None = None
+    telephony_provider: str | None = None
+    telephony_account_sid: str | None = None
+    telephony_auth_token: SecretStr | None = None
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_empty_database_url(cls, value: object) -> object:
+        """Treat blank NIRA_DATABASE_URL strings as unset."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    def get_sqlalchemy_database_url(self) -> str | None:
+        """Return a SQLAlchemy-compatible database URL using the psycopg driver."""
+        if self.database_url is None:
+            return None
+        raw_url = self.database_url.get_secret_value().strip()
+        if not raw_url:
+            return None
+        if raw_url.startswith("postgres://"):
+            return f"postgresql+psycopg://{raw_url.removeprefix('postgres://')}"
+        if raw_url.startswith("postgresql://"):
+            return f"postgresql+psycopg://{raw_url.removeprefix('postgresql://')}"
+        return raw_url
+
+    @field_validator("api_prefix")
+    @classmethod
+    def normalize_api_prefix(cls, value: str) -> str:
+        """Ensure non-empty API prefixes start with '/' and omit trailing slashes."""
+        stripped = value.strip()
+        if not stripped or stripped == "/":
+            return ""
+        return f"/{stripped.strip('/')}"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the cached singleton Settings instance."""
+    return Settings()

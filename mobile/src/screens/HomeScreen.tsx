@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -9,6 +10,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -18,15 +20,47 @@ import { Greeting } from '../components/Greeting';
 import { MicrophoneButton } from '../components/MicrophoneButton';
 import { QuickSuggestion } from '../components/QuickSuggestion';
 import { Footer } from '../components/Footer';
+import { getDefaultApiBaseUrl, normalizeBaseUrl } from '../config/api';
 import { COLORS } from '../constants/colors';
 import {
   MOCK_VOICE_INTERACTIONS,
   QUICK_SUGGESTIONS,
 } from '../constants/suggestions';
+import {
+  activateAssistant,
+  deactivateAssistant,
+  syncBackendState,
+} from '../services/niraApi';
+import { HealthResponse, NiraApiError } from '../types/api';
 import { AssistantState } from '../types/assistant';
 
 const PROCESSING_DELAY_MS = 900;
 const RESPONDING_RESET_MS = 3500;
+
+function formatUpdatedAt(isoTimestamp: string | null): string {
+  if (!isoTimestamp) {
+    return 'Not synced';
+  }
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) {
+    return isoTimestamp;
+  }
+  return parsed.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function toFriendlyErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof NiraApiError) {
+    return error.message;
+  }
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return fallback;
+}
 
 export const HomeScreen: React.FC = () => {
   const { height } = useWindowDimensions();
@@ -41,28 +75,127 @@ export const HomeScreen: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [isSettingsVisible, setIsSettingsVisible] = useState(false);
-  const [isOnline, setIsOnline] = useState(true);
   const [simulateError, setSimulateError] = useState(false);
 
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
+    getDefaultApiBaseUrl()
+  );
+  const [draftBaseUrl, setDraftBaseUrl] = useState<string>(() =>
+    getDefaultApiBaseUrl()
+  );
+  const [isOnline, setIsOnline] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(true);
+  const [isTogglingAssistant, setIsTogglingAssistant] = useState(false);
+  const [backendHealth, setBackendHealth] = useState<HealthResponse | null>(
+    null
+  );
+  const [isAssistantActive, setIsAssistantActive] = useState(false);
+  const [assistantUpdatedAt, setAssistantUpdatedAt] = useState<string | null>(
+    null
+  );
+  const [backendStatusError, setBackendStatusError] = useState<string | null>(
+    null
+  );
+
   const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const syncControllerRef = useRef<AbortController | null>(null);
 
   const clearScheduledTimers = useCallback(() => {
     timersRef.current.forEach((timerId) => clearTimeout(timerId));
     timersRef.current = [];
   }, []);
 
-  useEffect(() => {
-    return () => {
-      clearScheduledTimers();
-    };
-  }, [clearScheduledTimers]);
+  const refreshBackendConnection = useCallback(
+    async (targetBaseUrl: string): Promise<boolean> => {
+      if (syncControllerRef.current) {
+        syncControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      syncControllerRef.current = controller;
 
-  const scheduleTimeout = useCallback(
-    (callback: () => void, delayMs: number) => {
-      const id = setTimeout(callback, delayMs);
-      timersRef.current.push(id);
+      setIsSyncing(true);
+      setBackendStatusError(null);
+
+      try {
+        const result = await syncBackendState({
+          baseUrl: targetBaseUrl,
+          signal: controller.signal,
+        });
+        setBackendHealth(result.health);
+        setIsOnline(true);
+        setIsAssistantActive(result.assistant.is_active);
+        setAssistantUpdatedAt(result.assistant.updated_at);
+        setBackendStatusError(null);
+        return true;
+      } catch (error) {
+        if (error instanceof NiraApiError && error.code === 'ABORTED') {
+          return false;
+        }
+        setIsOnline(false);
+        setBackendHealth(null);
+        setBackendStatusError(
+          toFriendlyErrorMessage(
+            error,
+            `Unable to reach NIRA backend at ${targetBaseUrl}.`
+          )
+        );
+        return false;
+      } finally {
+        if (syncControllerRef.current === controller) {
+          syncControllerRef.current = null;
+          setIsSyncing(false);
+        }
+      }
     },
     []
+  );
+
+  useEffect(() => {
+    void refreshBackendConnection(apiBaseUrl);
+    return () => {
+      clearScheduledTimers();
+      if (syncControllerRef.current) {
+        syncControllerRef.current.abort();
+      }
+    };
+  }, [apiBaseUrl, clearScheduledTimers, refreshBackendConnection]);
+
+  const handleToggleAssistant = useCallback(
+    async (nextActive: boolean): Promise<boolean> => {
+      if (isTogglingAssistant) {
+        return false;
+      }
+      setIsTogglingAssistant(true);
+      setBackendStatusError(null);
+
+      try {
+        const updated = nextActive
+          ? await activateAssistant({ baseUrl: apiBaseUrl })
+          : await deactivateAssistant({ baseUrl: apiBaseUrl });
+
+        setIsOnline(true);
+        setIsAssistantActive(updated.is_active);
+        setAssistantUpdatedAt(updated.updated_at);
+        if (updated.is_active && assistantState === 'error') {
+          setErrorMessage(null);
+          setAssistantState('idle');
+        }
+        return true;
+      } catch (error) {
+        const message = toFriendlyErrorMessage(
+          error,
+          'Failed to update assistant state on backend.'
+        );
+        setBackendStatusError(message);
+        if (error instanceof NiraApiError && error.statusCode === null) {
+          setIsOnline(false);
+        }
+        return false;
+      } finally {
+        setIsTogglingAssistant(false);
+      }
+    },
+    [apiBaseUrl, assistantState, isTogglingAssistant]
   );
 
   const runMockInteraction = useCallback(
@@ -73,13 +206,28 @@ export const HomeScreen: React.FC = () => {
       setErrorMessage(null);
       setAssistantState('processing');
 
-      scheduleTimeout(() => {
-        if (simulateError || !isOnline) {
+      const id = setTimeout(() => {
+        if (simulateError) {
           setAssistantState('error');
           setErrorMessage(
-            !isOnline
-              ? 'NIRA is offline. Enable Online Status in Settings to receive responses.'
-              : 'Simulated response error. Disable Simulate Error in Settings or dismiss to reset.'
+            'Simulated response error. Disable Simulate Error in Settings or dismiss to reset.'
+          );
+          return;
+        }
+
+        if (!isOnline) {
+          setAssistantState('error');
+          setErrorMessage(
+            backendStatusError ??
+              `NIRA backend is offline (${apiBaseUrl}). Start Uvicorn or verify Backend URL in Settings.`
+          );
+          return;
+        }
+
+        if (!isAssistantActive) {
+          setAssistantState('error');
+          setErrorMessage(
+            'NIRA assistant is inactive on the backend. Activate NIRA below or in Settings to continue.'
           );
           return;
         }
@@ -87,12 +235,22 @@ export const HomeScreen: React.FC = () => {
         setAssistantState('responding');
         setAssistantReply(mockResponse);
 
-        scheduleTimeout(() => {
+        const resetId = setTimeout(() => {
           setAssistantState('idle');
         }, RESPONDING_RESET_MS);
+        timersRef.current.push(resetId);
       }, PROCESSING_DELAY_MS);
+
+      timersRef.current.push(id);
     },
-    [clearScheduledTimers, isOnline, scheduleTimeout, simulateError]
+    [
+      apiBaseUrl,
+      backendStatusError,
+      clearScheduledTimers,
+      isAssistantActive,
+      isOnline,
+      simulateError,
+    ]
   );
 
   const handleMicrophonePress = () => {
@@ -136,7 +294,14 @@ export const HomeScreen: React.FC = () => {
     }
   };
 
-  const handleRetryInteraction = () => {
+  const handleRetryInteraction = async () => {
+    if (!isOnline) {
+      const reconnected = await refreshBackendConnection(apiBaseUrl);
+      if (!reconnected) {
+        return;
+      }
+    }
+
     if (!activePrompt) {
       handleDismissPreview();
       return;
@@ -154,11 +319,43 @@ export const HomeScreen: React.FC = () => {
     runMockInteraction(activePrompt, fallbackReply);
   };
 
+  const handleApplyBaseUrl = () => {
+    const normalized = normalizeBaseUrl(draftBaseUrl);
+    if (!normalized) {
+      setBackendStatusError('Backend URL cannot be empty.');
+      return;
+    }
+    setDraftBaseUrl(normalized);
+    if (normalized === apiBaseUrl) {
+      void refreshBackendConnection(normalized);
+    } else {
+      setApiBaseUrl(normalized);
+    }
+  };
+
+  const handleResetBaseUrl = () => {
+    const defaultUrl = getDefaultApiBaseUrl();
+    setDraftBaseUrl(defaultUrl);
+    if (defaultUrl === apiBaseUrl) {
+      void refreshBackendConnection(defaultUrl);
+    } else {
+      setApiBaseUrl(defaultUrl);
+    }
+  };
+
   const currentSuggestion = QUICK_SUGGESTIONS[suggestionIndex];
   const androidTopInset =
     Platform.OS === 'android' ? (RNStatusBar.currentHeight ?? 24) + 12 : 15;
   const showInteractionCard =
     activePrompt !== null || assistantReply !== null || errorMessage !== null;
+
+  const statusPillLabel = isSyncing
+    ? 'SYNCING BACKEND...'
+    : !isOnline
+      ? 'BACKEND OFFLINE (TAP TO RETRY)'
+      : isAssistantActive
+        ? 'ASSISTANT ACTIVE • TAP TO PAUSE'
+        : 'ASSISTANT INACTIVE • TAP TO ACTIVATE';
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -173,7 +370,51 @@ export const HomeScreen: React.FC = () => {
         bounces={false}
         keyboardShouldPersistTaps="handled"
       >
-        <Header isOnline={isOnline} />
+        <Header
+          isOnline={isOnline}
+          statusLabel={isSyncing ? 'CHECKING' : undefined}
+        />
+
+        <View style={styles.backendPillRow}>
+          <Pressable
+            onPress={() => {
+              if (!isOnline) {
+                void refreshBackendConnection(apiBaseUrl);
+                return;
+              }
+              void handleToggleAssistant(!isAssistantActive);
+            }}
+            disabled={isSyncing || isTogglingAssistant}
+            accessibilityRole="button"
+            accessibilityLabel={statusPillLabel}
+            style={({ pressed }) => [
+              styles.backendPill,
+              isOnline && isAssistantActive && styles.backendPillActive,
+              !isOnline && !isSyncing && styles.backendPillOffline,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            {isSyncing || isTogglingAssistant ? (
+              <ActivityIndicator
+                size="small"
+                color={COLORS.textAccent}
+                style={styles.pillSpinner}
+              />
+            ) : (
+              <View
+                style={[
+                  styles.pillDot,
+                  isOnline && isAssistantActive
+                    ? styles.pillDotActive
+                    : !isOnline
+                      ? styles.pillDotOffline
+                      : styles.pillDotInactive,
+                ]}
+              />
+            )}
+            <Text style={styles.backendPillText}>{statusPillLabel}</Text>
+          </Pressable>
+        </View>
 
         <View
           style={[
@@ -247,17 +488,34 @@ export const HomeScreen: React.FC = () => {
             {errorMessage !== null && (
               <View style={styles.errorContainer}>
                 <Text style={styles.errorText}>{errorMessage}</Text>
-                <Pressable
-                  onPress={handleRetryInteraction}
-                  accessibilityRole="button"
-                  accessibilityLabel="Try request again"
-                  style={({ pressed }) => [
-                    styles.retryButton,
-                    pressed && styles.buttonPressed,
-                  ]}
-                >
-                  <Text style={styles.retryButtonText}>Try Again</Text>
-                </Pressable>
+                <View style={styles.errorActions}>
+                  <Pressable
+                    onPress={() => void handleRetryInteraction()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Try request again"
+                    style={({ pressed }) => [
+                      styles.retryButton,
+                      pressed && styles.buttonPressed,
+                    ]}
+                  >
+                    <Text style={styles.retryButtonText}>Try Again</Text>
+                  </Pressable>
+
+                  {isOnline && !isAssistantActive && (
+                    <Pressable
+                      onPress={() => void handleToggleAssistant(true)}
+                      disabled={isTogglingAssistant}
+                      accessibilityRole="button"
+                      accessibilityLabel="Activate NIRA assistant"
+                      style={({ pressed }) => [
+                        styles.activateInlineButton,
+                        pressed && styles.buttonPressed,
+                      ]}
+                    >
+                      <Text style={styles.retryButtonText}>Activate NIRA</Text>
+                    </Pressable>
+                  )}
+                </View>
               </View>
             )}
           </View>
@@ -293,79 +551,176 @@ export const HomeScreen: React.FC = () => {
             onPress={() => setIsSettingsVisible(false)}
             accessibilityLabel="Close settings backdrop"
           />
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>NIRA Settings</Text>
-              <Text style={styles.modalSubtitle}>
-                Natural Interaction and Reasoning Assistant
-              </Text>
-            </View>
-
-            <View style={styles.modalInfoBlock}>
-              <View style={styles.modalRow}>
-                <Text style={styles.modalRowLabel}>Assistant Mode</Text>
-                <Text style={styles.modalRowValue}>Local Mock UI</Text>
-              </View>
-              <View style={styles.modalRow}>
-                <Text style={styles.modalRowLabel}>Current UI State</Text>
-                <Text style={styles.modalStateBadge}>
-                  {assistantState.toUpperCase()}
+          <ScrollView
+            contentContainerStyle={styles.modalScrollContainer}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          >
+            <View style={styles.modalCard}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>NIRA Settings</Text>
+                <Text style={styles.modalSubtitle}>
+                  Natural Interaction and Reasoning Assistant
                 </Text>
               </View>
-            </View>
 
-            <View style={styles.modalControls}>
-              <View style={styles.switchRow}>
-                <View style={styles.switchTextGroup}>
-                  <Text style={styles.switchLabel}>Online Status</Text>
-                  <Text style={styles.switchHint}>
-                    Toggle header status indicator
+              <View style={styles.modalInfoBlock}>
+                <View style={styles.modalRow}>
+                  <Text style={styles.modalRowLabel}>Backend Connection</Text>
+                  <Text
+                    style={[
+                      styles.modalStateBadge,
+                      !isOnline && styles.modalStateBadgeOffline,
+                    ]}
+                  >
+                    {isSyncing
+                      ? 'SYNCING...'
+                      : isOnline
+                        ? 'CONNECTED'
+                        : 'OFFLINE'}
                   </Text>
                 </View>
-                <Switch
-                  value={isOnline}
-                  onValueChange={setIsOnline}
-                  trackColor={{
-                    false: COLORS.borderSubtle,
-                    true: COLORS.micInner,
-                  }}
-                  thumbColor={COLORS.textPrimary}
-                  accessibilityLabel="Toggle online status"
-                />
-              </View>
-
-              <View style={styles.switchRow}>
-                <View style={styles.switchTextGroup}>
-                  <Text style={styles.switchLabel}>Simulate Error State</Text>
-                  <Text style={styles.switchHint}>
-                    Test error UI on next interaction
+                <View style={styles.modalRow}>
+                  <Text style={styles.modalRowLabel}>Service</Text>
+                  <Text style={styles.modalRowValue}>
+                    {backendHealth
+                      ? `${backendHealth.app} v${backendHealth.version} (${backendHealth.environment})`
+                      : 'Unavailable'}
                   </Text>
                 </View>
-                <Switch
-                  value={simulateError}
-                  onValueChange={setSimulateError}
-                  trackColor={{
-                    false: COLORS.borderSubtle,
-                    true: COLORS.micInnerError,
-                  }}
-                  thumbColor={COLORS.textPrimary}
-                  accessibilityLabel="Toggle simulated error state"
-                />
+                <View style={styles.modalRow}>
+                  <Text style={styles.modalRowLabel}>Last State Update</Text>
+                  <Text style={styles.modalRowValue}>
+                    {formatUpdatedAt(assistantUpdatedAt)}
+                  </Text>
+                </View>
               </View>
-            </View>
 
-            <Pressable
-              onPress={() => setIsSettingsVisible(false)}
-              accessibilityRole="button"
-              accessibilityLabel="Close settings"
-              style={({ pressed }) => [
-                styles.closeButton,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.closeButtonText}>Close</Text>
-            </Pressable>
-          </View>
+              {backendStatusError && (
+                <View style={styles.modalErrorBanner}>
+                  <Text style={styles.modalErrorText}>
+                    {backendStatusError}
+                  </Text>
+                </View>
+              )}
+
+              <View style={styles.modalControls}>
+                <View style={styles.switchRow}>
+                  <View style={styles.switchTextGroup}>
+                    <Text style={styles.switchLabel}>
+                      NIRA Assistant Active
+                    </Text>
+                    <Text style={styles.switchHint}>
+                      Toggles /api/v1/assistant/activate &amp; deactivate (app
+                      state only)
+                    </Text>
+                  </View>
+                  <Switch
+                    value={isAssistantActive}
+                    disabled={!isOnline || isTogglingAssistant}
+                    onValueChange={(nextValue) => {
+                      void handleToggleAssistant(nextValue);
+                    }}
+                    trackColor={{
+                      false: COLORS.borderSubtle,
+                      true: COLORS.micInner,
+                    }}
+                    thumbColor={COLORS.textPrimary}
+                    accessibilityLabel="Toggle NIRA assistant active state"
+                  />
+                </View>
+
+                <View style={styles.switchRow}>
+                  <View style={styles.switchTextGroup}>
+                    <Text style={styles.switchLabel}>Simulate Error State</Text>
+                    <Text style={styles.switchHint}>
+                      Test error UI on next interaction
+                    </Text>
+                  </View>
+                  <Switch
+                    value={simulateError}
+                    onValueChange={setSimulateError}
+                    trackColor={{
+                      false: COLORS.borderSubtle,
+                      true: COLORS.micInnerError,
+                    }}
+                    thumbColor={COLORS.textPrimary}
+                    accessibilityLabel="Toggle simulated error state"
+                  />
+                </View>
+
+                <View style={styles.urlSection}>
+                  <Text style={styles.switchLabel}>Backend Base URL</Text>
+                  <Text style={styles.switchHint}>
+                    Emulator: 10.0.2.2:8000 • Physical device: host LAN IP
+                  </Text>
+                  <TextInput
+                    value={draftBaseUrl}
+                    onChangeText={setDraftBaseUrl}
+                    placeholder="http://127.0.0.1:8000"
+                    placeholderTextColor={COLORS.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    style={styles.urlInput}
+                    accessibilityLabel="Backend base URL"
+                  />
+                  <View style={styles.urlActions}>
+                    <Pressable
+                      onPress={handleApplyBaseUrl}
+                      disabled={isSyncing}
+                      accessibilityRole="button"
+                      accessibilityLabel="Save and test backend URL"
+                      style={({ pressed }) => [
+                        styles.secondaryButton,
+                        pressed && styles.buttonPressed,
+                      ]}
+                    >
+                      <Text style={styles.secondaryButtonText}>
+                        Save &amp; Sync
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={handleResetBaseUrl}
+                      disabled={isSyncing}
+                      accessibilityRole="button"
+                      accessibilityLabel="Reset backend URL to default"
+                      style={({ pressed }) => [
+                        styles.ghostButton,
+                        pressed && styles.buttonPressed,
+                      ]}
+                    >
+                      <Text style={styles.ghostButtonText}>Default</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void refreshBackendConnection(apiBaseUrl)}
+                      disabled={isSyncing}
+                      accessibilityRole="button"
+                      accessibilityLabel="Refresh backend connection"
+                      style={({ pressed }) => [
+                        styles.ghostButton,
+                        pressed && styles.buttonPressed,
+                      ]}
+                    >
+                      <Text style={styles.ghostButtonText}>Refresh</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+
+              <Pressable
+                onPress={() => setIsSettingsVisible(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close settings"
+                style={({ pressed }) => [
+                  styles.closeButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.closeButtonText}>Close</Text>
+              </Pressable>
+            </View>
+          </ScrollView>
         </View>
       </Modal>
     </SafeAreaView>
@@ -383,20 +738,76 @@ const styles = StyleSheet.create({
     paddingHorizontal: 25,
   },
 
+  backendPillRow: {
+    alignItems: 'center',
+    marginTop: 18,
+  },
+
+  backendPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+
+  backendPillActive: {
+    backgroundColor: COLORS.onlineBadgeBg,
+    borderColor: COLORS.onlineGreen,
+  },
+
+  backendPillOffline: {
+    backgroundColor: COLORS.offlineBadgeBg,
+    borderColor: COLORS.errorBorder,
+  },
+
+  pillSpinner: {
+    marginRight: 8,
+  },
+
+  pillDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    marginRight: 8,
+  },
+
+  pillDotActive: {
+    backgroundColor: COLORS.onlineGreen,
+  },
+
+  pillDotInactive: {
+    backgroundColor: COLORS.textAccent,
+  },
+
+  pillDotOffline: {
+    backgroundColor: COLORS.offlineText,
+  },
+
+  backendPillText: {
+    color: COLORS.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.1,
+  },
+
   greetingSection: {
-    marginTop: 75,
+    marginTop: 48,
   },
 
   greetingSectionCompact: {
-    marginTop: 32,
+    marginTop: 24,
   },
 
   microphoneSection: {
-    marginTop: 55,
+    marginTop: 44,
   },
 
   microphoneSectionCompact: {
-    marginTop: 32,
+    marginTop: 28,
   },
 
   interactionCard: {
@@ -466,10 +877,22 @@ const styles = StyleSheet.create({
     lineHeight: 19,
   },
 
-  retryButton: {
-    alignSelf: 'flex-start',
+  errorActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
     marginTop: 12,
+  },
+
+  retryButton: {
     backgroundColor: COLORS.micInnerError,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+
+  activateInlineButton: {
+    backgroundColor: COLORS.micInner,
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 10,
@@ -482,11 +905,11 @@ const styles = StyleSheet.create({
   },
 
   suggestionSection: {
-    marginTop: 55,
+    marginTop: 48,
   },
 
   suggestionSectionCompact: {
-    marginTop: 30,
+    marginTop: 28,
   },
 
   footerSection: {
@@ -498,8 +921,8 @@ const styles = StyleSheet.create({
   modalOverlay: {
     flex: 1,
     justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
+    paddingVertical: 24,
   },
 
   modalBackdrop: {
@@ -509,6 +932,12 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     backgroundColor: COLORS.modalBackdrop,
+  },
+
+  modalScrollContainer: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 
   modalCard: {
@@ -541,7 +970,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.surfaceElevated,
     borderRadius: 14,
     padding: 14,
-    marginBottom: 16,
+    marginBottom: 14,
   },
 
   modalRow: {
@@ -549,6 +978,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingVertical: 6,
+    gap: 12,
   },
 
   modalRowLabel: {
@@ -558,8 +988,10 @@ const styles = StyleSheet.create({
 
   modalRowValue: {
     color: COLORS.textPrimary,
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
+    flexShrink: 1,
+    textAlign: 'right',
   },
 
   modalStateBadge: {
@@ -567,6 +999,25 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: 'bold',
     letterSpacing: 0.8,
+  },
+
+  modalStateBadgeOffline: {
+    color: COLORS.offlineText,
+  },
+
+  modalErrorBanner: {
+    backgroundColor: COLORS.errorBg,
+    borderWidth: 1,
+    borderColor: COLORS.errorBorder,
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 12,
+  },
+
+  modalErrorText: {
+    color: COLORS.errorText,
+    fontSize: 12,
+    lineHeight: 17,
   },
 
   modalControls: {
@@ -595,6 +1046,60 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 12,
     marginTop: 2,
+  },
+
+  urlSection: {
+    marginTop: 10,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.borderSubtle,
+  },
+
+  urlInput: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    borderRadius: 10,
+    color: COLORS.textPrimary,
+    fontSize: 13,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginTop: 10,
+  },
+
+  urlActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+
+  secondaryButton: {
+    backgroundColor: COLORS.micMiddle,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+
+  secondaryButtonText: {
+    color: COLORS.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  ghostButton: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+
+  ghostButtonText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
   },
 
   closeButton: {

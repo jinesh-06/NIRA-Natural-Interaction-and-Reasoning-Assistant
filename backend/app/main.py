@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.assistant import router as assistant_router
 from app.api.routes.health import router as health_router
@@ -46,6 +47,15 @@ def create_app() -> FastAPI:
     application.state.assistant_state = AssistantState()
 
     register_exception_handlers(application)
+
+    if settings.cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Accept", "Content-Type"],
+        )
 
     # Keep health check at root (/health) independent of versioned API prefix.
     application.include_router(health_router)

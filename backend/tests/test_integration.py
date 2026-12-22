@@ -92,6 +92,20 @@ def test_custom_api_prefix_integration(monkeypatch: pytest.MonkeyPatch) -> None:
         assert client.get("/api/v1/assistant/status").status_code == 404
 
 
+def test_cors_preflight_allows_expo_web_origin() -> None:
+    """Verify configured Expo Web origins receive CORS headers."""
+    with TestClient(create_app()) as client:
+        preflight = client.options(
+            "/api/v1/assistant/status",
+            headers={
+                "Origin": "http://localhost:8081",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "http://localhost:8081"
+
+
 def test_database_alembic_and_get_db_integration_with_app_lifespan(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

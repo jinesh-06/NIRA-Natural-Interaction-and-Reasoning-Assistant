@@ -99,6 +99,7 @@ Settings in [app/core/config.py](app/core/config.py) load from `backend/.env` an
 | `NIRA_DEBUG` | `false` (`true` in `.env.example`) | Debug mode flag |
 | `NIRA_LOG_LEVEL` | `None` | Optional log level override (`DEBUG` in dev, `INFO` in prod when unset) |
 | `NIRA_API_PREFIX` | `/api/v1` | URL prefix for versioned API routers |
+| `NIRA_CORS_ORIGINS` | Expo Web localhost origins | Allowed CORS origins (comma-separated or JSON list) |
 | `NIRA_DATABASE_URL` | `None` | PostgreSQL connection URL (e.g., `postgresql+psycopg://user:password@localhost:5432/nira`) |
 
 > [!NOTE]

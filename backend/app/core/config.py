@@ -1,10 +1,12 @@
 """Application configuration settings loaded from environment variables."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE_PATH = BACKEND_DIR / ".env"
@@ -32,6 +34,14 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str | None = None
     api_prefix: str = "/api/v1"
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "http://localhost:8081",
+            "http://127.0.0.1:8081",
+            "http://localhost:19006",
+            "http://127.0.0.1:19006",
+        ]
+    )
 
     # Database
     database_url: SecretStr | None = None
@@ -67,6 +77,19 @@ class Settings(BaseSettings):
         if raw_url.startswith("postgresql://"):
             return f"postgresql+psycopg://{raw_url.removeprefix('postgresql://')}"
         return raw_url
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: object) -> object:
+        """Accept comma-separated strings or JSON arrays for NIRA_CORS_ORIGINS."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                return json.loads(stripped)
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+        return value
 
     @field_validator("api_prefix")
     @classmethod

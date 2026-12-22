@@ -84,6 +84,19 @@ def test_api_prefix_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings(_env_file=None, api_prefix="").api_prefix == ""
 
 
+def test_cors_origins_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify NIRA_CORS_ORIGINS parses comma-separated strings and JSON arrays."""
+    monkeypatch.setenv("NIRA_CORS_ORIGINS", "http://localhost:8081, http://localhost:3000")
+    assert get_settings().cors_origins == [
+        "http://localhost:8081",
+        "http://localhost:3000",
+    ]
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("NIRA_CORS_ORIGINS", '["http://127.0.0.1:8081"]')
+    assert get_settings().cors_origins == ["http://127.0.0.1:8081"]
+
+
 def test_create_app_uses_centralized_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify FastAPI app and health endpoint reflect overridden settings."""
     monkeypatch.setenv("NIRA_APP_NAME", "NIRA Custom")

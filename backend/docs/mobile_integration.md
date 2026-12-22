@@ -1,6 +1,6 @@
 # NIRA Backend – Android / Mobile Integration Guide
 
-This document describes the current backend HTTP API contract and local network setup for integrating the Android (Flutter) client with the NIRA backend.
+This document describes the current backend HTTP API contract and local network setup for integrating the **Expo React Native (`mobile/`)** client with the NIRA backend.
 
 > [!IMPORTANT]
 > The current backend provides **health checks** and **application-level assistant ON/OFF state control**. It does not yet implement authentication, persistent assistant state across server restarts, AI voice/reasoning endpoints, or live telephony call handling.
@@ -9,13 +9,13 @@ This document describes the current backend HTTP API contract and local network 
 
 ## 1. Base URL Configuration
 
-Configure the API base URL via environment/build configuration in the mobile client rather than hardcoding a machine IP address.
+Configure the API base URL in `mobile/.env.local` using `EXPO_PUBLIC_API_BASE_URL` (see `mobile/.env.example`) rather than hardcoding a machine IP address. When `EXPO_PUBLIC_API_BASE_URL` is omitted, `mobile/src/config/api.ts` defaults to `http://10.0.2.2:8000` on Android and `http://127.0.0.1:8000` on iOS/Web, and the Backend URL can also be overridden at runtime inside the mobile Settings modal.
 
 ### Local Development Targets
 
 | Client Environment | Base URL | Notes |
 | --- | --- | --- |
-| **Local machine (curl / browser / Swagger)** | `http://127.0.0.1:8000` | Connects directly on the host machine. |
+| **Local machine (curl / browser / Swagger / Expo Web)** | `http://127.0.0.1:8000` | Connects directly on the host machine (`NIRA_CORS_ORIGINS` allows `localhost:8081` / `19006` by default). |
 | **Android Emulator** | `http://10.0.2.2:8000` | Android Emulator maps `10.0.2.2` to the host computer's loopback (`127.0.0.1`). |
 | **Physical Android Device (same Wi-Fi / LAN)** | `http://<HOST_LAN_IP>:8000` | `localhost` / `127.0.0.1` on a phone refers to **the phone itself**, not your development computer. Use your development machine's current LAN IP (obtained via `ipconfig` on Windows or `ip addr` / `ifconfig` on macOS/Linux), and bind Uvicorn to `0.0.0.0` (see below). |
 

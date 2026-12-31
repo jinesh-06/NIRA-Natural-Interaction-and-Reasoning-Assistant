@@ -1,12 +1,30 @@
 """Tests for the Assistant ON/OFF control API and state isolation."""
 
+from collections.abc import Iterator
 from datetime import datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
-from app.core.assistant_state import AssistantState, get_assistant_state
+from app.core.assistant_state import (
+    InMemoryAssistantState,
+    get_assistant_state,
+)
+from app.core.config import get_settings
 from app.core.exceptions import ExternalServiceException
+from app.database.session import dispose_engine
 from app.main import create_app
+
+
+@pytest.fixture(autouse=True)
+def isolate_from_dev_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep in-memory assistant API unit tests isolated from backend/.env PostgreSQL."""
+    dispose_engine()
+    get_settings.cache_clear()
+    monkeypatch.setenv("NIRA_DATABASE_URL", "")
+    yield
+    dispose_engine()
+    get_settings.cache_clear()
 
 
 def test_initial_assistant_state_is_inactive() -> None:
@@ -102,7 +120,7 @@ def test_state_isolation_between_separate_app_instances() -> None:
 def test_dependency_override_and_health_endpoint_preserved() -> None:
     """Verify dependency injection override works and /health remains unaffected."""
     app = create_app()
-    custom_state = AssistantState(initial_active=True)
+    custom_state = InMemoryAssistantState(initial_active=True)
     app.dependency_overrides[get_assistant_state] = lambda: custom_state
     client = TestClient(app)
 
@@ -126,7 +144,7 @@ def test_assistant_endpoints_error_handling_compatibility() -> None:
     assert method_res.json()["error"]["code"] == "HTTP_ERROR"
 
     # Simulated application exception via dependency override
-    def _raise_app_error() -> AssistantState:
+    def _raise_app_error() -> InMemoryAssistantState:
         raise ExternalServiceException("State backend unavailable.")
 
     app.dependency_overrides[get_assistant_state] = _raise_app_error
@@ -141,7 +159,7 @@ def test_assistant_endpoints_error_handling_compatibility() -> None:
     }
 
     # Simulated unexpected exception via dependency override hides internals
-    def _raise_unexpected() -> AssistantState:
+    def _raise_unexpected() -> InMemoryAssistantState:
         raise RuntimeError("secret_internal_state_pointer")
 
     app.dependency_overrides[get_assistant_state] = _raise_unexpected

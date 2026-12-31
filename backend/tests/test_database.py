@@ -75,7 +75,7 @@ def test_database_configuration_and_credential_safety(monkeypatch: pytest.Monkey
 
 def test_app_starts_without_database_configured(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify FastAPI app initializes without PostgreSQL when NIRA_DATABASE_URL is unset."""
-    monkeypatch.delenv("NIRA_DATABASE_URL", raising=False)
+    monkeypatch.setenv("NIRA_DATABASE_URL", "")
     application = create_app()
     assert application.title
 

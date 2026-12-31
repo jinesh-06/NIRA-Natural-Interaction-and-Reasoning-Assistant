@@ -36,7 +36,7 @@ def test_full_app_lifespan_and_api_flow_without_postgres(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify startup/shutdown, /health, and assistant transitions work without PostgreSQL."""
-    monkeypatch.delenv("NIRA_DATABASE_URL", raising=False)
+    monkeypatch.setenv("NIRA_DATABASE_URL", "")
     monkeypatch.setenv("NIRA_ENV", "production")
     monkeypatch.setenv("NIRA_DEBUG", "false")
 
@@ -84,6 +84,7 @@ def test_full_app_lifespan_and_api_flow_without_postgres(
 
 def test_custom_api_prefix_integration(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify NIRA_API_PREFIX mounts assistant routes while keeping /health at root."""
+    monkeypatch.setenv("NIRA_DATABASE_URL", "")
     monkeypatch.setenv("NIRA_API_PREFIX", "/api/v2")
 
     with TestClient(create_app()) as client:
@@ -92,8 +93,9 @@ def test_custom_api_prefix_integration(monkeypatch: pytest.MonkeyPatch) -> None:
         assert client.get("/api/v1/assistant/status").status_code == 404
 
 
-def test_cors_preflight_allows_expo_web_origin() -> None:
+def test_cors_preflight_allows_expo_web_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify configured Expo Web origins receive CORS headers."""
+    monkeypatch.setenv("NIRA_DATABASE_URL", "")
     with TestClient(create_app()) as client:
         preflight = client.options(
             "/api/v1/assistant/status",

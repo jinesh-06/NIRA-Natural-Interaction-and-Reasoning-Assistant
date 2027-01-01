@@ -46,7 +46,7 @@ def isolated_db_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
 
     alembic_cfg = Config(str(backend_dir / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
-    command.upgrade(alembic_cfg, "head")
+    command.upgrade(alembic_cfg, "1a705e7119c8")
     return db_url
 
 

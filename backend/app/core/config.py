@@ -50,9 +50,14 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0)
     db_pool_pre_ping: bool = True
 
-    # Future integrations (optional; left unset until implemented)
+    # AI Provider
     ai_provider: str | None = None
     ai_api_key: SecretStr | None = None
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5:1.5b"
+    ai_timeout_seconds: float = Field(default=60.0, gt=0)
+
+    # Future integrations (optional; left unset until implemented)
     telephony_provider: str | None = None
     telephony_account_sid: str | None = None
     telephony_auth_token: SecretStr | None = None
@@ -90,6 +95,15 @@ class Settings(BaseSettings):
                 return json.loads(stripped)
             return [item.strip() for item in stripped.split(",") if item.strip()]
         return value
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def normalize_ollama_base_url(cls, value: str) -> str:
+        """Strip whitespace and trailing slashes from the Ollama endpoint URL."""
+        stripped = value.strip().rstrip("/")
+        if not stripped:
+            raise ValueError("NIRA_OLLAMA_BASE_URL cannot be empty.")
+        return stripped
 
     @field_validator("api_prefix")
     @classmethod

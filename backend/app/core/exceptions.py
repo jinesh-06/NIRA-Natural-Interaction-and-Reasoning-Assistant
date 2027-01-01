@@ -88,6 +88,14 @@ class ExternalServiceException(NiraException):
     message = "An external service error occurred."
 
 
+class ServiceUnavailableException(NiraException):
+    """Raised when a required backend dependency is temporarily unavailable."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    error_code = "SERVICE_UNAVAILABLE"
+    message = "The requested service is temporarily unavailable."
+
+
 def _build_error_response(
     *,
     status_code: int,

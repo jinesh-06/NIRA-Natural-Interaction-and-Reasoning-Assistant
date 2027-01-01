@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.database.session import dispose_engine
+from app.services.ai.factory import create_ai_provider
 
 
 @asynccontextmanager
@@ -20,6 +21,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown lifecycle events."""
     settings = application.state.settings
     configure_logging(settings)
+    if getattr(application.state, "ai_provider", None) is None:
+        application.state.ai_provider = create_ai_provider(settings)
     logger = get_logger("nira.app")
     logger.info(
         "Application started (app=%s, version=%s, env=%s)",
@@ -27,9 +30,15 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         settings.app_version,
         settings.environment,
     )
-    yield
-    dispose_engine()
-    logger.info("Application shutting down (app=%s)", settings.app_name)
+    try:
+        yield
+    finally:
+        ai_provider = getattr(application.state, "ai_provider", None)
+        if ai_provider is not None:
+            await ai_provider.aclose()
+            application.state.ai_provider = None
+        dispose_engine()
+        logger.info("Application shutting down (app=%s)", settings.app_name)
 
 
 def create_app() -> FastAPI:

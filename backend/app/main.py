@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.assistant import router as assistant_router
+from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.core.assistant_state import AssistantState
 from app.core.config import get_settings
@@ -69,6 +70,7 @@ def create_app() -> FastAPI:
     # Keep health check at root (/health) independent of versioned API prefix.
     application.include_router(health_router)
     application.include_router(assistant_router, prefix=settings.api_prefix)
+    application.include_router(chat_router, prefix=settings.api_prefix)
     return application
 
 

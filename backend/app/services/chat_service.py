@@ -15,13 +15,20 @@ from app.core.exceptions import (
     NiraException,
     NotFoundException,
 )
+from app.core.identity import DEFAULT_DEV_USER_ID
 from app.core.logging import get_logger
 from app.database.base import utc_now
 from app.database.models.chat_message import ChatMessage, ChatMessageRole
 from app.database.models.chat_session import ChatSession, DEFAULT_CHAT_SESSION_TITLE
+from app.database.models.user_memory import UserMemory
 from app.database.session import get_db
 from app.services.ai.base import AIMessage, AIProvider, AIRole
 from app.services.ai.factory import get_ai_provider
+from app.services.memory_service import (
+    MemoryService,
+    format_memory_context,
+    get_memory_service,
+)
 
 logger = get_logger("nira.chat")
 
@@ -62,6 +69,7 @@ class ChatService:
         ai_provider: AIProvider,
         assistant_state: AssistantStateStore,
         *,
+        memory_service: MemoryService | None = None,
         max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
         system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
     ) -> None:
@@ -70,6 +78,7 @@ class ChatService:
         self._db = db
         self._ai_provider = ai_provider
         self._assistant_state = assistant_state
+        self._memory_service = memory_service or MemoryService(db)
         self._max_history_messages = max_history_messages
         self._system_prompt = system_prompt.strip() if system_prompt and system_prompt.strip() else None
 
@@ -159,11 +168,23 @@ class ChatService:
         )
         return list(self._db.execute(stmt).scalars().all())
 
-    def _build_ai_messages(self, history: list[ChatMessage]) -> list[AIMessage]:
-        """Convert bounded persisted ChatMessage rows into AIProvider messages."""
+    def _build_ai_messages(
+        self,
+        history: list[ChatMessage],
+        memories: list[UserMemory] | None = None,
+    ) -> list[AIMessage]:
+        """Convert bounded persisted ChatMessage rows and user memories into AI messages."""
         ai_messages: list[AIMessage] = []
-        if self._system_prompt is not None:
-            ai_messages.append(AIMessage(role=AIRole.SYSTEM, content=self._system_prompt))
+        memory_block = format_memory_context(memories) if memories else ""
+        if self._system_prompt is not None and memory_block:
+            system_content = f"{self._system_prompt}\n\n{memory_block}"
+        elif self._system_prompt is not None:
+            system_content = self._system_prompt
+        else:
+            system_content = memory_block
+
+        if system_content:
+            ai_messages.append(AIMessage(role=AIRole.SYSTEM, content=system_content))
         for message in history:
             ai_messages.append(AIMessage(role=AIRole(message.role), content=message.content))
         return ai_messages
@@ -173,9 +194,10 @@ class ChatService:
         session_id: uuid.UUID,
         content: str,
         *,
+        user_id: str = DEFAULT_DEV_USER_ID,
         model: str | None = None,
     ) -> ChatTurnResult:
-        """Persist a user message, generate an AI reply, and save the reply."""
+        """Persist a user message, generate an AI reply with memory context, and save facts."""
         cleaned_content = content.strip()
         if not cleaned_content:
             raise BadRequestException(
@@ -211,7 +233,11 @@ class ChatService:
             chat_session.id,
             limit=self._max_history_messages,
         )
-        ai_messages = self._build_ai_messages(history)
+        memories = self._memory_service.get_relevant_memories(
+            user_id=user_id,
+            query=cleaned_content,
+        )
+        ai_messages = self._build_ai_messages(history, memories)
 
         try:
             ai_response = await self._ai_provider.generate(ai_messages, model=model)
@@ -246,6 +272,19 @@ class ChatService:
             self._db.rollback()
             raise
 
+        try:
+            self._memory_service.extract_and_save_from_message(
+                user_id=user_id,
+                content=cleaned_content,
+                source_session_id=chat_session.id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist extracted personal memory (session_id=%s, error_type=%s)",
+                chat_session.id,
+                type(exc).__name__,
+            )
+
         logger.info(
             "Chat turn completed (session_id=%s, provider=%s, model=%s)",
             chat_session.id,
@@ -266,10 +305,12 @@ def get_chat_service(
     db: Session = Depends(get_db),
     ai_provider: AIProvider = Depends(get_ai_provider),
     assistant_state: AssistantStateStore = Depends(get_assistant_state),
+    memory_service: MemoryService = Depends(get_memory_service),
 ) -> ChatService:
     """FastAPI dependency returning a ChatService wired to existing app dependencies."""
     return ChatService(
         db=db,
         ai_provider=ai_provider,
         assistant_state=assistant_state,
+        memory_service=memory_service,
     )

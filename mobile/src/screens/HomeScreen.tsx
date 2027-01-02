@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -20,6 +21,13 @@ import { Greeting } from '../components/Greeting';
 import { MicrophoneButton } from '../components/MicrophoneButton';
 import { QuickSuggestion } from '../components/QuickSuggestion';
 import { Footer } from '../components/Footer';
+import { ChatInput } from '../components/ChatInput';
+import {
+  ChatMessageList,
+  ChatResponseMeta,
+} from '../components/ChatMessageList';
+import { ChatSessionsModal } from '../components/ChatSessionsModal';
+import { MemoriesModal } from '../components/MemoriesModal';
 import { getDefaultApiBaseUrl, normalizeBaseUrl } from '../config/api';
 import { COLORS } from '../constants/colors';
 import {
@@ -28,14 +36,25 @@ import {
 } from '../constants/suggestions';
 import {
   activateAssistant,
+  createChatSession,
   deactivateAssistant,
+  deleteMemory,
+  getChatMessages,
+  listChatSessions,
+  listMemories,
+  sendChatMessage,
   syncBackendState,
 } from '../services/niraApi';
-import { HealthResponse, NiraApiError } from '../types/api';
+import {
+  ChatMessageResponse,
+  ChatSessionResponse,
+  HealthResponse,
+  NiraApiError,
+  UserMemoryResponse,
+} from '../types/api';
 import { AssistantState } from '../types/assistant';
 
-const PROCESSING_DELAY_MS = 900;
-const RESPONDING_RESET_MS = 3500;
+const RESPONDING_RESET_MS = 2500;
 
 function formatUpdatedAt(isoTimestamp: string | null): string {
   if (!isoTimestamp) {
@@ -54,6 +73,15 @@ function formatUpdatedAt(isoTimestamp: string | null): string {
 
 function toFriendlyErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof NiraApiError) {
+    if (error.code === 'TIMEOUT') {
+      return 'The AI assistant took too long to respond. Please try again.';
+    }
+    if (error.code === 'NETWORK_ERROR') {
+      return error.message;
+    }
+    if (error.code === 'ASSISTANT_INACTIVE' || error.statusCode === 409) {
+      return 'NIRA assistant is inactive on the backend. Activate NIRA to send messages.';
+    }
     return error.message;
   }
   if (error instanceof Error && error.message) {
@@ -70,12 +98,31 @@ export const HomeScreen: React.FC = () => {
   const [suggestionIndex, setSuggestionIndex] = useState(0);
   const [voiceIndex, setVoiceIndex] = useState(0);
 
-  const [activePrompt, setActivePrompt] = useState<string | null>(null);
-  const [assistantReply, setAssistantReply] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessageResponse[]>([]);
+  const [draftMessage, setDraftMessage] = useState('');
+  const [lastResponseMeta, setLastResponseMeta] =
+    useState<ChatResponseMeta | null>(null);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+  const [lastFailedSession, setLastFailedSession] =
+    useState<ChatSessionResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isSendingChat, setIsSendingChat] = useState(false);
+
+  const [isSessionsModalVisible, setIsSessionsModalVisible] = useState(false);
+  const [chatSessions, setChatSessions] = useState<ChatSessionResponse[]>([]);
+  const [isLoadingSessions, setIsLoadingSessions] = useState(false);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
 
   const [isSettingsVisible, setIsSettingsVisible] = useState(false);
   const [simulateError, setSimulateError] = useState(false);
+
+  const [isMemoriesModalVisible, setIsMemoriesModalVisible] = useState(false);
+  const [memories, setMemories] = useState<UserMemoryResponse[]>([]);
+  const [isLoadingMemories, setIsLoadingMemories] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+  const [memoriesError, setMemoriesError] = useState<string | null>(null);
 
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
     getDefaultApiBaseUrl()
@@ -97,13 +144,70 @@ export const HomeScreen: React.FC = () => {
     null
   );
 
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const isMountedRef = useRef(true);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncControllerRef = useRef<AbortController | null>(null);
+  const chatControllerRef = useRef<AbortController | null>(null);
+  const sessionsControllerRef = useRef<AbortController | null>(null);
+  const messagesControllerRef = useRef<AbortController | null>(null);
+  const memoriesControllerRef = useRef<AbortController | null>(null);
+  const chatRequestIdRef = useRef(0);
+  const messagesRequestIdRef = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const isLoadingMessagesRef = useRef(false);
+  const isSendingRef = useRef(false);
 
-  const clearScheduledTimers = useCallback(() => {
-    timersRef.current.forEach((timerId) => clearTimeout(timerId));
-    timersRef.current = [];
+  const setActiveSession = useCallback((nextSessionId: string | null) => {
+    activeSessionIdRef.current = nextSessionId;
+    setActiveSessionId(nextSessionId);
   }, []);
+
+  const clearResetTimer = useCallback(() => {
+    if (resetTimerRef.current !== null) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelInFlightChat = useCallback(() => {
+    chatRequestIdRef.current += 1;
+    if (chatControllerRef.current) {
+      chatControllerRef.current.abort();
+      chatControllerRef.current = null;
+    }
+    isSendingRef.current = false;
+  }, []);
+
+  const cancelInFlightMessages = useCallback(() => {
+    messagesRequestIdRef.current += 1;
+    if (messagesControllerRef.current) {
+      messagesControllerRef.current.abort();
+      messagesControllerRef.current = null;
+    }
+    isLoadingMessagesRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      clearResetTimer();
+      cancelInFlightChat();
+      cancelInFlightMessages();
+      if (syncControllerRef.current) {
+        syncControllerRef.current.abort();
+        syncControllerRef.current = null;
+      }
+      if (sessionsControllerRef.current) {
+        sessionsControllerRef.current.abort();
+        sessionsControllerRef.current = null;
+      }
+      if (memoriesControllerRef.current) {
+        memoriesControllerRef.current.abort();
+        memoriesControllerRef.current = null;
+      }
+    };
+  }, [cancelInFlightChat, cancelInFlightMessages, clearResetTimer]);
 
   const refreshBackendConnection = useCallback(
     async (targetBaseUrl: string): Promise<boolean> => {
@@ -113,14 +217,19 @@ export const HomeScreen: React.FC = () => {
       const controller = new AbortController();
       syncControllerRef.current = controller;
 
-      setIsSyncing(true);
-      setBackendStatusError(null);
+      if (isMountedRef.current) {
+        setIsSyncing(true);
+        setBackendStatusError(null);
+      }
 
       try {
         const result = await syncBackendState({
           baseUrl: targetBaseUrl,
           signal: controller.signal,
         });
+        if (!isMountedRef.current || controller.signal.aborted) {
+          return false;
+        }
         setBackendHealth(result.health);
         setIsOnline(true);
         setIsAssistantActive(result.assistant.is_active);
@@ -128,7 +237,11 @@ export const HomeScreen: React.FC = () => {
         setBackendStatusError(null);
         return true;
       } catch (error) {
-        if (error instanceof NiraApiError && error.code === 'ABORTED') {
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          (error instanceof NiraApiError && error.code === 'ABORTED')
+        ) {
           return false;
         }
         setIsOnline(false);
@@ -143,7 +256,9 @@ export const HomeScreen: React.FC = () => {
       } finally {
         if (syncControllerRef.current === controller) {
           syncControllerRef.current = null;
-          setIsSyncing(false);
+          if (isMountedRef.current) {
+            setIsSyncing(false);
+          }
         }
       }
     },
@@ -152,13 +267,7 @@ export const HomeScreen: React.FC = () => {
 
   useEffect(() => {
     void refreshBackendConnection(apiBaseUrl);
-    return () => {
-      clearScheduledTimers();
-      if (syncControllerRef.current) {
-        syncControllerRef.current.abort();
-      }
-    };
-  }, [apiBaseUrl, clearScheduledTimers, refreshBackendConnection]);
+  }, [apiBaseUrl, refreshBackendConnection]);
 
   const handleToggleAssistant = useCallback(
     async (nextActive: boolean): Promise<boolean> => {
@@ -173,6 +282,9 @@ export const HomeScreen: React.FC = () => {
           ? await activateAssistant({ baseUrl: apiBaseUrl })
           : await deactivateAssistant({ baseUrl: apiBaseUrl });
 
+        if (!isMountedRef.current) {
+          return false;
+        }
         setIsOnline(true);
         setIsAssistantActive(updated.is_active);
         setAssistantUpdatedAt(updated.updated_at);
@@ -182,6 +294,9 @@ export const HomeScreen: React.FC = () => {
         }
         return true;
       } catch (error) {
+        if (!isMountedRef.current) {
+          return false;
+        }
         const message = toFriendlyErrorMessage(
           error,
           'Failed to update assistant state on backend.'
@@ -192,70 +307,423 @@ export const HomeScreen: React.FC = () => {
         }
         return false;
       } finally {
-        setIsTogglingAssistant(false);
+        if (isMountedRef.current) {
+          setIsTogglingAssistant(false);
+        }
       }
     },
     [apiBaseUrl, assistantState, isTogglingAssistant]
   );
 
-  const runMockInteraction = useCallback(
-    (prompt: string, mockResponse: string) => {
-      clearScheduledTimers();
-      setActivePrompt(prompt);
-      setAssistantReply(null);
+  const fetchChatSessions = useCallback(async (targetBaseUrl: string) => {
+    if (sessionsControllerRef.current) {
+      sessionsControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    sessionsControllerRef.current = controller;
+
+    if (isMountedRef.current) {
+      setIsLoadingSessions(true);
+      setSessionsError(null);
+    }
+
+    try {
+      const sessions = await listChatSessions(
+        { limit: 50, offset: 0 },
+        { baseUrl: targetBaseUrl, signal: controller.signal }
+      );
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      setChatSessions(sessions);
+      setSessionsError(null);
+    } catch (error) {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof NiraApiError && error.code === 'ABORTED')
+      ) {
+        return;
+      }
+      setSessionsError(
+        toFriendlyErrorMessage(error, 'Failed to load conversation history.')
+      );
+    } finally {
+      if (sessionsControllerRef.current === controller) {
+        sessionsControllerRef.current = null;
+        if (isMountedRef.current) {
+          setIsLoadingSessions(false);
+        }
+      }
+    }
+  }, []);
+
+  const handleOpenSessionsModal = useCallback(() => {
+    setIsSessionsModalVisible(true);
+    void fetchChatSessions(apiBaseUrl);
+  }, [apiBaseUrl, fetchChatSessions]);
+
+  const fetchMemories = useCallback(async (targetBaseUrl: string) => {
+    if (memoriesControllerRef.current) {
+      memoriesControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    memoriesControllerRef.current = controller;
+
+    if (isMountedRef.current) {
+      setIsLoadingMemories(true);
+      setMemoriesError(null);
+    }
+
+    try {
+      const items = await listMemories(
+        { limit: 100 },
+        { baseUrl: targetBaseUrl, signal: controller.signal }
+      );
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      setMemories(items);
+      setMemoriesError(null);
+    } catch (error) {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof NiraApiError && error.code === 'ABORTED')
+      ) {
+        return;
+      }
+      setMemoriesError(
+        toFriendlyErrorMessage(error, 'Failed to load personal memories.')
+      );
+    } finally {
+      if (memoriesControllerRef.current === controller) {
+        memoriesControllerRef.current = null;
+        if (isMountedRef.current) {
+          setIsLoadingMemories(false);
+        }
+      }
+    }
+  }, []);
+
+  const handleOpenMemoriesModal = useCallback(() => {
+    setIsSettingsVisible(false);
+    setIsMemoriesModalVisible(true);
+    void fetchMemories(apiBaseUrl);
+  }, [apiBaseUrl, fetchMemories]);
+
+  const handleDeleteMemory = useCallback(
+    async (memoryId: string) => {
+      if (deletingMemoryId !== null) {
+        return;
+      }
+      setDeletingMemoryId(memoryId);
+      setMemoriesError(null);
+      try {
+        await deleteMemory(memoryId, { baseUrl: apiBaseUrl });
+        if (!isMountedRef.current) {
+          return;
+        }
+        setMemories((prev) => prev.filter((item) => item.id !== memoryId));
+      } catch (error) {
+        if (!isMountedRef.current) {
+          return;
+        }
+        setMemoriesError(
+          toFriendlyErrorMessage(error, 'Failed to delete memory.')
+        );
+      } finally {
+        if (isMountedRef.current) {
+          setDeletingMemoryId(null);
+        }
+      }
+    },
+    [apiBaseUrl, deletingMemoryId]
+  );
+
+  const handleNewChat = useCallback(() => {
+    clearResetTimer();
+    cancelInFlightChat();
+    cancelInFlightMessages();
+    setActiveSession(null);
+    setMessages([]);
+    setLastResponseMeta(null);
+    setLastFailedPrompt(null);
+    setLastFailedSession(null);
+    setErrorMessage(null);
+    setIsSendingChat(false);
+    setIsLoadingMessages(false);
+    setIsSessionsModalVisible(false);
+    setAssistantState('idle');
+  }, [
+    cancelInFlightChat,
+    cancelInFlightMessages,
+    clearResetTimer,
+    setActiveSession,
+  ]);
+
+  const handleSelectSession = useCallback(
+    async (session: ChatSessionResponse) => {
+      clearResetTimer();
+      cancelInFlightChat();
+      cancelInFlightMessages();
+
+      const requestId = messagesRequestIdRef.current;
+      const controller = new AbortController();
+      messagesControllerRef.current = controller;
+      isLoadingMessagesRef.current = true;
+
+      setIsSessionsModalVisible(false);
+      setActiveSession(session.id);
+      setMessages([]);
+      setLastResponseMeta(null);
+      setLastFailedPrompt(null);
+      setLastFailedSession(null);
       setErrorMessage(null);
+      setIsSendingChat(false);
+      setIsLoadingMessages(true);
+      setAssistantState('idle');
+
+      try {
+        const history = await getChatMessages(
+          session.id,
+          { limit: 100 },
+          { baseUrl: apiBaseUrl, signal: controller.signal }
+        );
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          messagesRequestIdRef.current !== requestId
+        ) {
+          return;
+        }
+        setMessages(history);
+        setLastFailedSession(null);
+        setIsOnline(true);
+      } catch (error) {
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          messagesRequestIdRef.current !== requestId ||
+          (error instanceof NiraApiError && error.code === 'ABORTED')
+        ) {
+          return;
+        }
+        if (error instanceof NiraApiError && error.code === 'NETWORK_ERROR') {
+          setIsOnline(false);
+        }
+        setLastFailedSession(session);
+        setErrorMessage(
+          toFriendlyErrorMessage(
+            error,
+            'Failed to load messages for this conversation.'
+          )
+        );
+        setAssistantState('error');
+      } finally {
+        if (messagesControllerRef.current === controller) {
+          messagesControllerRef.current = null;
+          isLoadingMessagesRef.current = false;
+          if (isMountedRef.current) {
+            setIsLoadingMessages(false);
+          }
+        }
+      }
+    },
+    [
+      apiBaseUrl,
+      cancelInFlightChat,
+      cancelInFlightMessages,
+      clearResetTimer,
+      setActiveSession,
+    ]
+  );
+
+  const sendPromptToBackend = useCallback(
+    async (
+      rawPrompt: string,
+      options?: { clearDraftOnSuccess?: boolean }
+    ): Promise<void> => {
+      const cleanedPrompt = rawPrompt.trim();
+      if (
+        !cleanedPrompt ||
+        isSendingRef.current ||
+        isLoadingMessagesRef.current
+      ) {
+        return;
+      }
+
+      clearResetTimer();
+      setErrorMessage(null);
+      setLastFailedPrompt(null);
+      setLastFailedSession(null);
+
+      if (simulateError) {
+        setLastFailedPrompt(cleanedPrompt);
+        setAssistantState('error');
+        setErrorMessage(
+          'Simulated response error. Disable Simulate Error in Settings or retry.'
+        );
+        return;
+      }
+
+      if (!isOnline) {
+        setLastFailedPrompt(cleanedPrompt);
+        setAssistantState('error');
+        setErrorMessage(
+          backendStatusError ??
+            `NIRA backend is offline (${apiBaseUrl}). Start Uvicorn or verify Backend URL in Settings.`
+        );
+        return;
+      }
+
+      if (!isAssistantActive) {
+        setLastFailedPrompt(cleanedPrompt);
+        setAssistantState('error');
+        setErrorMessage(
+          'NIRA assistant is inactive on the backend. Activate NIRA to send messages.'
+        );
+        return;
+      }
+
+      const requestId = chatRequestIdRef.current + 1;
+      chatRequestIdRef.current = requestId;
+      const controller = new AbortController();
+      chatControllerRef.current = controller;
+      isSendingRef.current = true;
+
+      setIsSendingChat(true);
       setAssistantState('processing');
 
-      const id = setTimeout(() => {
-        if (simulateError) {
-          setAssistantState('error');
-          setErrorMessage(
-            'Simulated response error. Disable Simulate Error in Settings or dismiss to reset.'
+      try {
+        let sessionId = activeSessionIdRef.current;
+        let createdNewSession = false;
+        if (!sessionId) {
+          const created = await createChatSession(
+            { title: cleanedPrompt.slice(0, 60) },
+            { baseUrl: apiBaseUrl, signal: controller.signal }
           );
+          if (
+            !isMountedRef.current ||
+            controller.signal.aborted ||
+            chatRequestIdRef.current !== requestId
+          ) {
+            return;
+          }
+          sessionId = created.id;
+          createdNewSession = true;
+          setActiveSession(sessionId);
+          setChatSessions((prev) => [
+            created,
+            ...prev.filter((item) => item.id !== created.id),
+          ]);
+        }
+
+        const turn = await sendChatMessage(
+          sessionId,
+          { content: cleanedPrompt },
+          { baseUrl: apiBaseUrl, signal: controller.signal }
+        );
+
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          chatRequestIdRef.current !== requestId ||
+          activeSessionIdRef.current !== sessionId
+        ) {
           return;
         }
 
-        if (!isOnline) {
-          setAssistantState('error');
-          setErrorMessage(
-            backendStatusError ??
-              `NIRA backend is offline (${apiBaseUrl}). Start Uvicorn or verify Backend URL in Settings.`
-          );
-          return;
+        setIsOnline(true);
+        setMessages((prev) => [
+          ...prev,
+          turn.user_message,
+          turn.assistant_message,
+        ]);
+        setChatSessions((prev) => [
+          turn.session,
+          ...prev.filter((item) => item.id !== turn.session.id),
+        ]);
+        if (createdNewSession) {
+          void fetchChatSessions(apiBaseUrl);
         }
-
-        if (!isAssistantActive) {
-          setAssistantState('error');
-          setErrorMessage(
-            'NIRA assistant is inactive on the backend. Activate NIRA below or in Settings to continue.'
-          );
-          return;
+        setLastResponseMeta({
+          provider: turn.provider,
+          model: turn.model,
+          latencyMs: turn.latency_ms,
+        });
+        setLastFailedPrompt(null);
+        if (options?.clearDraftOnSuccess) {
+          setDraftMessage('');
         }
-
         setAssistantState('responding');
-        setAssistantReply(mockResponse);
 
-        const resetId = setTimeout(() => {
-          setAssistantState('idle');
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null;
+          if (isMountedRef.current) {
+            setAssistantState('idle');
+          }
         }, RESPONDING_RESET_MS);
-        timersRef.current.push(resetId);
-      }, PROCESSING_DELAY_MS);
+      } catch (error) {
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          chatRequestIdRef.current !== requestId ||
+          (error instanceof NiraApiError && error.code === 'ABORTED')
+        ) {
+          return;
+        }
 
-      timersRef.current.push(id);
+        if (error instanceof NiraApiError) {
+          if (error.statusCode === 409 || error.code === 'ASSISTANT_INACTIVE') {
+            setIsAssistantActive(false);
+          }
+          if (error.code === 'NETWORK_ERROR') {
+            setIsOnline(false);
+          }
+        }
+
+        setLastFailedPrompt(cleanedPrompt);
+        setAssistantState('error');
+        setErrorMessage(
+          toFriendlyErrorMessage(
+            error,
+            'Failed to receive a response from NIRA backend.'
+          )
+        );
+      } finally {
+        if (chatControllerRef.current === controller) {
+          chatControllerRef.current = null;
+          isSendingRef.current = false;
+          if (isMountedRef.current) {
+            setIsSendingChat(false);
+          }
+        }
+      }
     },
     [
       apiBaseUrl,
       backendStatusError,
-      clearScheduledTimers,
+      clearResetTimer,
+      fetchChatSessions,
       isAssistantActive,
       isOnline,
+      setActiveSession,
       simulateError,
     ]
   );
 
+  const handleSendDraft = () => {
+    void sendPromptToBackend(draftMessage, { clearDraftOnSuccess: true });
+  };
+
   const handleMicrophonePress = () => {
+    if (isSendingChat || isLoadingMessages) {
+      return;
+    }
+
     if (assistantState === 'idle') {
-      clearScheduledTimers();
+      clearResetTimer();
       setErrorMessage(null);
       setAssistantState('listening');
       return;
@@ -264,59 +732,55 @@ export const HomeScreen: React.FC = () => {
     if (assistantState === 'listening') {
       const voiceSample = MOCK_VOICE_INTERACTIONS[voiceIndex];
       setVoiceIndex((prev) => (prev + 1) % MOCK_VOICE_INTERACTIONS.length);
-      runMockInteraction(voiceSample.prompt, voiceSample.mockResponse);
+      void sendPromptToBackend(voiceSample.prompt);
       return;
     }
 
     if (assistantState === 'responding' || assistantState === 'error') {
-      clearScheduledTimers();
+      clearResetTimer();
       setErrorMessage(null);
       setAssistantState('idle');
     }
   };
 
   const handleSuggestionPress = () => {
-    if (assistantState === 'processing') {
+    if (isSendingChat || isLoadingMessages) {
       return;
     }
     const selected = QUICK_SUGGESTIONS[suggestionIndex];
     setSuggestionIndex((prev) => (prev + 1) % QUICK_SUGGESTIONS.length);
-    runMockInteraction(selected.prompt, selected.mockResponse);
+    void sendPromptToBackend(selected.prompt);
   };
 
-  const handleDismissPreview = () => {
-    clearScheduledTimers();
-    setActivePrompt(null);
-    setAssistantReply(null);
+  const handleDismissError = () => {
     setErrorMessage(null);
-    if (assistantState !== 'idle') {
+    setLastFailedPrompt(null);
+    setLastFailedSession(null);
+    if (assistantState === 'error') {
       setAssistantState('idle');
     }
   };
 
-  const handleRetryInteraction = async () => {
+  const handleRetryLastPrompt = async () => {
     if (!isOnline) {
       const reconnected = await refreshBackendConnection(apiBaseUrl);
       if (!reconnected) {
         return;
       }
     }
-
-    if (!activePrompt) {
-      handleDismissPreview();
+    if (lastFailedSession !== null) {
+      await handleSelectSession(lastFailedSession);
       return;
     }
-    const matchedSuggestion = QUICK_SUGGESTIONS.find(
-      (item) => item.prompt === activePrompt
-    );
-    const matchedVoice = MOCK_VOICE_INTERACTIONS.find(
-      (item) => item.prompt === activePrompt
-    );
-    const fallbackReply =
-      matchedSuggestion?.mockResponse ??
-      matchedVoice?.mockResponse ??
-      'NIRA is ready to help whenever you are.';
-    runMockInteraction(activePrompt, fallbackReply);
+    if (!lastFailedPrompt) {
+      handleDismissError();
+      return;
+    }
+    const shouldClearDraft =
+      draftMessage.trim() === lastFailedPrompt.trim();
+    await sendPromptToBackend(lastFailedPrompt, {
+      clearDraftOnSuccess: shouldClearDraft,
+    });
   };
 
   const handleApplyBaseUrl = () => {
@@ -326,28 +790,36 @@ export const HomeScreen: React.FC = () => {
       return;
     }
     setDraftBaseUrl(normalized);
-    if (normalized === apiBaseUrl) {
-      void refreshBackendConnection(normalized);
-    } else {
+    if (normalized !== apiBaseUrl) {
+      setChatSessions([]);
+      setSessionsError(null);
+      setMemories([]);
+      setMemoriesError(null);
+      handleNewChat();
       setApiBaseUrl(normalized);
+    } else {
+      void refreshBackendConnection(normalized);
     }
   };
 
   const handleResetBaseUrl = () => {
     const defaultUrl = getDefaultApiBaseUrl();
     setDraftBaseUrl(defaultUrl);
-    if (defaultUrl === apiBaseUrl) {
-      void refreshBackendConnection(defaultUrl);
-    } else {
+    if (defaultUrl !== apiBaseUrl) {
+      setChatSessions([]);
+      setSessionsError(null);
+      setMemories([]);
+      setMemoriesError(null);
+      handleNewChat();
       setApiBaseUrl(defaultUrl);
+    } else {
+      void refreshBackendConnection(defaultUrl);
     }
   };
 
   const currentSuggestion = QUICK_SUGGESTIONS[suggestionIndex];
   const androidTopInset =
     Platform.OS === 'android' ? (RNStatusBar.currentHeight ?? 24) + 12 : 15;
-  const showInteractionCard =
-    activePrompt !== null || assistantReply !== null || errorMessage !== null;
 
   const statusPillLabel = isSyncing
     ? 'SYNCING BACKEND...'
@@ -361,145 +833,159 @@ export const HomeScreen: React.FC = () => {
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
 
-      <ScrollView
-        contentContainerStyle={[
-          styles.scrollContent,
-          { paddingTop: androidTopInset },
-        ]}
-        showsVerticalScrollIndicator={false}
-        bounces={false}
-        keyboardShouldPersistTaps="handled"
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Header
-          isOnline={isOnline}
-          statusLabel={isSyncing ? 'CHECKING' : undefined}
-        />
-
-        <View style={styles.backendPillRow}>
-          <Pressable
-            onPress={() => {
-              if (!isOnline) {
-                void refreshBackendConnection(apiBaseUrl);
-                return;
-              }
-              void handleToggleAssistant(!isAssistantActive);
-            }}
-            disabled={isSyncing || isTogglingAssistant}
-            accessibilityRole="button"
-            accessibilityLabel={statusPillLabel}
-            style={({ pressed }) => [
-              styles.backendPill,
-              isOnline && isAssistantActive && styles.backendPillActive,
-              !isOnline && !isSyncing && styles.backendPillOffline,
-              pressed && styles.buttonPressed,
-            ]}
-          >
-            {isSyncing || isTogglingAssistant ? (
-              <ActivityIndicator
-                size="small"
-                color={COLORS.textAccent}
-                style={styles.pillSpinner}
-              />
-            ) : (
-              <View
-                style={[
-                  styles.pillDot,
-                  isOnline && isAssistantActive
-                    ? styles.pillDotActive
-                    : !isOnline
-                      ? styles.pillDotOffline
-                      : styles.pillDotInactive,
-                ]}
-              />
-            )}
-            <Text style={styles.backendPillText}>{statusPillLabel}</Text>
-          </Pressable>
-        </View>
-
-        <View
-          style={[
-            styles.greetingSection,
-            isCompactScreen && styles.greetingSectionCompact,
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            { paddingTop: androidTopInset },
           ]}
+          showsVerticalScrollIndicator={false}
+          bounces={false}
+          keyboardShouldPersistTaps="handled"
         >
-          <Greeting />
-        </View>
-
-        <View
-          style={[
-            styles.microphoneSection,
-            isCompactScreen && styles.microphoneSectionCompact,
-          ]}
-        >
-          <MicrophoneButton
-            state={assistantState}
-            onPress={handleMicrophonePress}
+          <Header
+            isOnline={isOnline}
+            statusLabel={isSyncing ? 'CHECKING' : undefined}
           />
-        </View>
 
-        {showInteractionCard && (
+          <View style={styles.backendPillRow}>
+            <Pressable
+              onPress={() => {
+                if (!isOnline) {
+                  void refreshBackendConnection(apiBaseUrl);
+                  return;
+                }
+                void handleToggleAssistant(!isAssistantActive);
+              }}
+              disabled={isSyncing || isTogglingAssistant}
+              accessibilityRole="button"
+              accessibilityLabel={statusPillLabel}
+              style={({ pressed }) => [
+                styles.backendPill,
+                isOnline && isAssistantActive && styles.backendPillActive,
+                !isOnline && !isSyncing && styles.backendPillOffline,
+                pressed && styles.buttonPressed,
+              ]}
+            >
+              {isSyncing || isTogglingAssistant ? (
+                <ActivityIndicator
+                  size="small"
+                  color={COLORS.textAccent}
+                  style={styles.pillSpinner}
+                />
+              ) : (
+                <View
+                  style={[
+                    styles.pillDot,
+                    isOnline && isAssistantActive
+                      ? styles.pillDotActive
+                      : !isOnline
+                        ? styles.pillDotOffline
+                        : styles.pillDotInactive,
+                  ]}
+                />
+              )}
+              <Text style={styles.backendPillText}>{statusPillLabel}</Text>
+            </Pressable>
+          </View>
+
           <View
             style={[
-              styles.interactionCard,
-              errorMessage !== null && styles.interactionCardError,
+              styles.greetingSection,
+              isCompactScreen && styles.greetingSectionCompact,
             ]}
-            accessibilityLiveRegion="polite"
           >
-            <View style={styles.interactionHeader}>
-              <Text
-                style={[
-                  styles.interactionLabel,
-                  errorMessage !== null && styles.interactionLabelError,
-                ]}
-              >
-                {errorMessage !== null
-                  ? 'ASSISTANT ERROR'
-                  : assistantState === 'processing'
-                    ? 'PROCESSING REQUEST'
-                    : 'MOCK RESPONSE'}
-              </Text>
+            <Greeting />
+          </View>
 
-              {assistantState !== 'processing' && (
+          <View
+            style={[
+              styles.microphoneSection,
+              isCompactScreen && styles.microphoneSectionCompact,
+            ]}
+          >
+            <MicrophoneButton
+              state={assistantState}
+              onPress={handleMicrophonePress}
+            />
+          </View>
+
+          <View style={styles.chatSection}>
+            <View style={styles.chatHeader}>
+              <Text style={styles.chatTitle}>AI CHAT</Text>
+              <View style={styles.chatHeaderActions}>
                 <Pressable
-                  onPress={handleDismissPreview}
+                  onPress={handleOpenSessionsModal}
                   accessibilityRole="button"
-                  accessibilityLabel="Dismiss response preview"
+                  accessibilityLabel="Open conversation history"
                   hitSlop={8}
                 >
-                  <Text style={styles.dismissText}>Dismiss</Text>
+                  <Text style={styles.chatActionText}>History</Text>
                 </Pressable>
-              )}
+                {(messages.length > 0 || activeSessionId !== null) && (
+                  <Pressable
+                    onPress={handleNewChat}
+                    accessibilityRole="button"
+                    accessibilityLabel="Start a new chat session"
+                    hitSlop={8}
+                  >
+                    <Text style={styles.newChatText}>New Chat</Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
 
-            {activePrompt !== null && (
-              <Text style={styles.promptPreview}>“{activePrompt}”</Text>
-            )}
-
-            {assistantState === 'processing' && (
-              <Text style={styles.processingPreview}>
-                Thinking through your request...
-              </Text>
-            )}
-
-            {assistantReply !== null && (
-              <Text style={styles.replyText}>{assistantReply}</Text>
-            )}
+            <ChatMessageList
+              messages={messages}
+              isLoading={isSendingChat || isLoadingMessages}
+              loadingText={
+                isLoadingMessages
+                  ? 'Loading messages...'
+                  : 'NIRA is thinking...'
+              }
+              lastResponseMeta={lastResponseMeta}
+              maxHeight={280}
+            />
 
             {errorMessage !== null && (
-              <View style={styles.errorContainer}>
+              <View
+                style={styles.errorBanner}
+                accessibilityLiveRegion="polite"
+              >
+                <View style={styles.errorHeader}>
+                  <Text style={styles.errorLabel}>CHAT ERROR</Text>
+                  <Pressable
+                    onPress={handleDismissError}
+                    accessibilityRole="button"
+                    accessibilityLabel="Dismiss error"
+                    hitSlop={8}
+                  >
+                    <Text style={styles.dismissText}>Dismiss</Text>
+                  </Pressable>
+                </View>
                 <Text style={styles.errorText}>{errorMessage}</Text>
                 <View style={styles.errorActions}>
-                  <Pressable
-                    onPress={() => void handleRetryInteraction()}
-                    accessibilityRole="button"
-                    accessibilityLabel="Try request again"
-                    style={({ pressed }) => [
-                      styles.retryButton,
-                      pressed && styles.buttonPressed,
-                    ]}
-                  >
-                    <Text style={styles.retryButtonText}>Try Again</Text>
-                  </Pressable>
+                  {(lastFailedPrompt !== null || lastFailedSession !== null) && (
+                    <Pressable
+                      onPress={() => void handleRetryLastPrompt()}
+                      disabled={isSendingChat || isSyncing || isLoadingMessages}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        lastFailedSession !== null
+                          ? 'Retry loading conversation'
+                          : 'Retry last message'
+                      }
+                      style={({ pressed }) => [
+                        styles.retryButton,
+                        pressed && styles.buttonPressed,
+                      ]}
+                    >
+                      <Text style={styles.retryButtonText}>Try Again</Text>
+                    </Pressable>
+                  )}
 
                   {isOnline && !isAssistantActive && (
                     <Pressable
@@ -518,26 +1004,59 @@ export const HomeScreen: React.FC = () => {
                 </View>
               </View>
             )}
+
+            <View style={styles.chatInputWrapper}>
+              <ChatInput
+                value={draftMessage}
+                onChangeText={setDraftMessage}
+                onSend={handleSendDraft}
+                isSending={isSendingChat}
+                disabled={isSyncing || isLoadingMessages}
+              />
+            </View>
           </View>
-        )}
 
-        <View
-          style={[
-            styles.suggestionSection,
-            isCompactScreen && styles.suggestionSectionCompact,
-          ]}
-        >
-          <QuickSuggestion
-            suggestion={currentSuggestion.prompt}
-            onPress={handleSuggestionPress}
-            disabled={assistantState === 'processing'}
-          />
-        </View>
+          <View
+            style={[
+              styles.suggestionSection,
+              isCompactScreen && styles.suggestionSectionCompact,
+            ]}
+          >
+            <QuickSuggestion
+              suggestion={currentSuggestion.prompt}
+              onPress={handleSuggestionPress}
+              disabled={isSendingChat || isLoadingMessages}
+            />
+          </View>
 
-        <View style={styles.footerSection}>
-          <Footer onSettingsPress={() => setIsSettingsVisible(true)} />
-        </View>
-      </ScrollView>
+          <View style={styles.footerSection}>
+            <Footer onSettingsPress={() => setIsSettingsVisible(true)} />
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      <ChatSessionsModal
+        visible={isSessionsModalVisible}
+        sessions={chatSessions}
+        activeSessionId={activeSessionId}
+        isLoading={isLoadingSessions}
+        errorMessage={sessionsError}
+        onClose={() => setIsSessionsModalVisible(false)}
+        onRefresh={() => void fetchChatSessions(apiBaseUrl)}
+        onSelectSession={(session) => void handleSelectSession(session)}
+        onNewChat={handleNewChat}
+      />
+
+      <MemoriesModal
+        visible={isMemoriesModalVisible}
+        memories={memories}
+        isLoading={isLoadingMemories}
+        deletingMemoryId={deletingMemoryId}
+        errorMessage={memoriesError}
+        onClose={() => setIsMemoriesModalVisible(false)}
+        onRefresh={() => void fetchMemories(apiBaseUrl)}
+        onDeleteMemory={(memoryId) => void handleDeleteMemory(memoryId)}
+      />
 
       <Modal
         visible={isSettingsVisible}
@@ -611,8 +1130,7 @@ export const HomeScreen: React.FC = () => {
                       NIRA Assistant Active
                     </Text>
                     <Text style={styles.switchHint}>
-                      Toggles /api/v1/assistant/activate &amp; deactivate (app
-                      state only)
+                      Toggles /api/v1/assistant/activate &amp; deactivate
                     </Text>
                   </View>
                   <Switch
@@ -647,6 +1165,26 @@ export const HomeScreen: React.FC = () => {
                     thumbColor={COLORS.textPrimary}
                     accessibilityLabel="Toggle simulated error state"
                   />
+                </View>
+
+                <View style={styles.switchRow}>
+                  <View style={styles.switchTextGroup}>
+                    <Text style={styles.switchLabel}>Personal Memories</Text>
+                    <Text style={styles.switchHint}>
+                      View or delete facts remembered across chats
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={handleOpenMemoriesModal}
+                    accessibilityRole="button"
+                    accessibilityLabel="Manage personal memories"
+                    style={({ pressed }) => [
+                      styles.secondaryButton,
+                      pressed && styles.buttonPressed,
+                    ]}
+                  >
+                    <Text style={styles.secondaryButtonText}>Manage</Text>
+                  </Pressable>
                 </View>
 
                 <View style={styles.urlSection}>
@@ -728,6 +1266,10 @@ export const HomeScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
+
   safeArea: {
     flex: 1,
     backgroundColor: COLORS.background,
@@ -795,80 +1337,87 @@ const styles = StyleSheet.create({
   },
 
   greetingSection: {
-    marginTop: 48,
+    marginTop: 32,
   },
 
   greetingSectionCompact: {
-    marginTop: 24,
+    marginTop: 20,
   },
 
   microphoneSection: {
-    marginTop: 44,
+    marginTop: 28,
   },
 
   microphoneSectionCompact: {
+    marginTop: 20,
+  },
+
+  chatSection: {
     marginTop: 28,
+    gap: 10,
   },
 
-  interactionCard: {
-    backgroundColor: COLORS.surfaceElevated,
-    borderWidth: 1,
-    borderColor: COLORS.borderSubtle,
-    borderRadius: 18,
-    padding: 16,
-    marginTop: 28,
-  },
-
-  interactionCardError: {
-    backgroundColor: COLORS.errorBg,
-    borderColor: COLORS.errorBorder,
-  },
-
-  interactionHeader: {
+  chatHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
 
-  interactionLabel: {
+  chatHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+
+  chatActionText: {
+    color: COLORS.textAccent,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  chatTitle: {
     color: COLORS.textAccent,
     fontSize: 10,
     fontWeight: 'bold',
     letterSpacing: 1.4,
   },
 
-  interactionLabelError: {
+  newChatText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  chatInputWrapper: {
+    marginTop: 2,
+  },
+
+  errorBanner: {
+    backgroundColor: COLORS.errorBg,
+    borderWidth: 1,
+    borderColor: COLORS.errorBorder,
+    borderRadius: 14,
+    padding: 12,
+  },
+
+  errorHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+
+  errorLabel: {
     color: COLORS.errorText,
+    fontSize: 10,
+    fontWeight: 'bold',
+    letterSpacing: 1.2,
   },
 
   dismissText: {
     color: COLORS.textSecondary,
     fontSize: 12,
     fontWeight: '600',
-  },
-
-  promptPreview: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    fontStyle: 'italic',
-    marginTop: 8,
-  },
-
-  processingPreview: {
-    color: COLORS.textMuted,
-    fontSize: 14,
-    marginTop: 10,
-  },
-
-  replyText: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    lineHeight: 20,
-    marginTop: 10,
-  },
-
-  errorContainer: {
-    marginTop: 10,
   },
 
   errorText: {
@@ -881,7 +1430,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    marginTop: 12,
+    marginTop: 10,
   },
 
   retryButton: {
@@ -905,11 +1454,11 @@ const styles = StyleSheet.create({
   },
 
   suggestionSection: {
-    marginTop: 48,
+    marginTop: 24,
   },
 
   suggestionSectionCompact: {
-    marginTop: 28,
+    marginTop: 18,
   },
 
   footerSection: {

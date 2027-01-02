@@ -4,6 +4,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, status
 
+from app.core.identity import get_current_user_id
 from app.schemas.chat import (
     ChatMessageCreateRequest,
     ChatMessageResponse,
@@ -148,12 +149,14 @@ def get_chat_session_messages(
 async def send_chat_message(
     session_id: uuid.UUID,
     payload: ChatMessageCreateRequest,
+    user_id: str = Depends(get_current_user_id),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatTurnResponse:
     """Send a user message and return both persisted messages."""
     result = await service.send_message(
         session_id,
         payload.content,
+        user_id=user_id,
         model=payload.model,
     )
     return ChatTurnResponse(

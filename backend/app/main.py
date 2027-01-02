@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes.assistant import router as assistant_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
+from app.api.routes.memories import router as memories_router
 from app.core.assistant_state import AssistantState
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
@@ -63,14 +64,15 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST", "OPTIONS"],
-            allow_headers=["Accept", "Content-Type"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Accept", "Content-Type", "X-NIRA-User-ID"],
         )
 
     # Keep health check at root (/health) independent of versioned API prefix.
     application.include_router(health_router)
     application.include_router(assistant_router, prefix=settings.api_prefix)
     application.include_router(chat_router, prefix=settings.api_prefix)
+    application.include_router(memories_router, prefix=settings.api_prefix)
     return application
 
 

@@ -1,4 +1,5 @@
 import {
+  CHAT_REQUEST_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   getApiPrefix,
   getDefaultApiBaseUrl,
@@ -8,8 +9,16 @@ import {
 import {
   ApiErrorEnvelope,
   AssistantStatusResponse,
+  ChatMessageCreateRequest,
+  ChatMessageResponse,
+  ChatSessionCreateRequest,
+  ChatSessionResponse,
+  ChatTurnResponse,
   HealthResponse,
+  MemoryCategory,
   NiraApiError,
+  UserMemoryResponse,
+  UserMemoryUpsertRequest,
 } from '../types/api';
 
 export interface ApiClientOptions {
@@ -17,6 +26,25 @@ export interface ApiClientOptions {
   apiPrefix?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  userId?: string;
+}
+
+export interface ListMemoriesParams {
+  category?: MemoryCategory;
+  limit?: number;
+}
+
+interface RequestOptions extends ApiClientOptions {
+  body?: unknown;
+}
+
+export interface ListChatSessionsParams {
+  limit?: number;
+  offset?: number;
+}
+
+export interface GetChatMessagesParams {
+  limit?: number;
 }
 
 function isErrorEnvelope(payload: unknown): payload is ApiErrorEnvelope {
@@ -34,8 +62,8 @@ function isErrorEnvelope(payload: unknown): payload is ApiErrorEnvelope {
 
 async function requestJson<T>(
   path: string,
-  method: 'GET' | 'POST',
-  options: ApiClientOptions = {}
+  method: 'GET' | 'POST' | 'DELETE',
+  options: RequestOptions = {}
 ): Promise<T> {
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? getDefaultApiBaseUrl());
   if (!baseUrl) {
@@ -62,14 +90,24 @@ async function requestJson<T>(
     controller.abort();
   }, timeoutMs);
 
+  const hasBody = options.body !== undefined;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (hasBody) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (options.userId && options.userId.trim().length > 0) {
+    headers['X-NIRA-User-ID'] = options.userId.trim();
+  }
+
   const url = `${baseUrl}${path}`;
 
   try {
     const response = await fetch(url, {
       method,
-      headers: {
-        Accept: 'application/json',
-      },
+      headers,
+      body: hasBody ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
     });
 
@@ -98,6 +136,10 @@ async function requestJson<T>(
           code: 'HTTP_ERROR',
         }
       );
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
     }
 
     if (parsedBody === null) {
@@ -133,13 +175,51 @@ async function requestJson<T>(
   }
 }
 
+function resolvePrefix(apiPrefix?: string): string {
+  return apiPrefix !== undefined ? normalizeApiPrefix(apiPrefix) : getApiPrefix();
+}
+
 function buildAssistantPath(
   endpoint: 'status' | 'activate' | 'deactivate',
   apiPrefix?: string
 ): string {
-  const prefix =
-    apiPrefix !== undefined ? normalizeApiPrefix(apiPrefix) : getApiPrefix();
-  return `${prefix}/assistant/${endpoint}`;
+  return `${resolvePrefix(apiPrefix)}/assistant/${endpoint}`;
+}
+
+function encodeSessionId(sessionId: string): string {
+  const trimmed = sessionId.trim();
+  if (!trimmed) {
+    throw new NiraApiError('Chat session ID cannot be empty.', {
+      code: 'INVALID_SESSION_ID',
+    });
+  }
+  return encodeURIComponent(trimmed);
+}
+
+function buildChatSessionsPath(
+  apiPrefix?: string,
+  suffix = '',
+  queryParams?: Record<string, number | undefined>
+): string {
+  const basePath = `${resolvePrefix(apiPrefix)}/chat/sessions${suffix}`;
+  if (!queryParams) {
+    return basePath;
+  }
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(queryParams)) {
+    if (value !== undefined) {
+      search.append(key, String(value));
+    }
+  }
+  const queryString = search.toString();
+  return queryString ? `${basePath}?${queryString}` : basePath;
+}
+
+function withChatTimeout(options?: ApiClientOptions): ApiClientOptions {
+  return {
+    ...options,
+    timeoutMs: options?.timeoutMs ?? CHAT_REQUEST_TIMEOUT_MS,
+  };
 }
 
 export function checkHealth(
@@ -191,4 +271,139 @@ export async function syncBackendState(
     getAssistantStatus(options),
   ]);
   return { health, assistant };
+}
+
+export function createChatSession(
+  request?: ChatSessionCreateRequest,
+  options?: ApiClientOptions
+): Promise<ChatSessionResponse> {
+  return requestJson<ChatSessionResponse>(
+    buildChatSessionsPath(options?.apiPrefix),
+    'POST',
+    {
+      ...withChatTimeout(options),
+      ...(request !== undefined ? { body: request } : {}),
+    }
+  );
+}
+
+export function listChatSessions(
+  params?: ListChatSessionsParams,
+  options?: ApiClientOptions
+): Promise<ChatSessionResponse[]> {
+  return requestJson<ChatSessionResponse[]>(
+    buildChatSessionsPath(options?.apiPrefix, '', {
+      limit: params?.limit,
+      offset: params?.offset,
+    }),
+    'GET',
+    withChatTimeout(options)
+  );
+}
+
+export function getChatSession(
+  sessionId: string,
+  options?: ApiClientOptions
+): Promise<ChatSessionResponse> {
+  const encodedId = encodeSessionId(sessionId);
+  return requestJson<ChatSessionResponse>(
+    buildChatSessionsPath(options?.apiPrefix, `/${encodedId}`),
+    'GET',
+    withChatTimeout(options)
+  );
+}
+
+export function getChatMessages(
+  sessionId: string,
+  params?: GetChatMessagesParams,
+  options?: ApiClientOptions
+): Promise<ChatMessageResponse[]> {
+  const encodedId = encodeSessionId(sessionId);
+  return requestJson<ChatMessageResponse[]>(
+    buildChatSessionsPath(options?.apiPrefix, `/${encodedId}/messages`, {
+      limit: params?.limit,
+    }),
+    'GET',
+    withChatTimeout(options)
+  );
+}
+
+export function sendChatMessage(
+  sessionId: string,
+  request: ChatMessageCreateRequest,
+  options?: ApiClientOptions
+): Promise<ChatTurnResponse> {
+  const encodedId = encodeSessionId(sessionId);
+  return requestJson<ChatTurnResponse>(
+    buildChatSessionsPath(options?.apiPrefix, `/${encodedId}/messages`),
+    'POST',
+    {
+      ...withChatTimeout(options),
+      body: request,
+    }
+  );
+}
+
+function buildMemoriesPath(
+  apiPrefix?: string,
+  suffix = '',
+  queryParams?: Record<string, string | number | undefined>
+): string {
+  const basePath = `${resolvePrefix(apiPrefix)}/memories${suffix}`;
+  if (!queryParams) {
+    return basePath;
+  }
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(queryParams)) {
+    if (value !== undefined) {
+      search.append(key, String(value));
+    }
+  }
+  const queryString = search.toString();
+  return queryString ? `${basePath}?${queryString}` : basePath;
+}
+
+export function listMemories(
+  params?: ListMemoriesParams,
+  options?: ApiClientOptions
+): Promise<UserMemoryResponse[]> {
+  return requestJson<UserMemoryResponse[]>(
+    buildMemoriesPath(options?.apiPrefix, '', {
+      category: params?.category,
+      limit: params?.limit,
+    }),
+    'GET',
+    options
+  );
+}
+
+export function upsertMemory(
+  request: UserMemoryUpsertRequest,
+  options?: ApiClientOptions
+): Promise<UserMemoryResponse> {
+  return requestJson<UserMemoryResponse>(
+    buildMemoriesPath(options?.apiPrefix),
+    'POST',
+    {
+      ...options,
+      body: request,
+    }
+  );
+}
+
+export function deleteMemory(
+  memoryId: string,
+  options?: ApiClientOptions
+): Promise<void> {
+  const trimmed = memoryId.trim();
+  if (!trimmed) {
+    throw new NiraApiError('Memory ID cannot be empty.', {
+      code: 'INVALID_MEMORY_ID',
+    });
+  }
+  return requestJson<void>(
+    buildMemoriesPath(options?.apiPrefix, `/${encodeURIComponent(trimmed)}`),
+    'DELETE',
+    options
+  );
 }

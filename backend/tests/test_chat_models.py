@@ -83,7 +83,7 @@ def test_alembic_chat_migration_upgrade_and_downgrade(
             inspector = inspect(conn)
             tables = set(inspector.get_table_names())
             msg_indexes = {idx["name"] for idx in inspector.get_indexes("chat_messages")}
-        assert rev == "528fd8952e04"
+        assert rev == "a7c3f1d2e840"
         assert {"chat_sessions", "chat_messages"}.issubset(tables)
         assert {
             "ix_chat_messages_role",
@@ -93,7 +93,7 @@ def test_alembic_chat_migration_upgrade_and_downgrade(
     finally:
         engine.dispose()
 
-    command.downgrade(alembic_cfg, "-1")
+    command.downgrade(alembic_cfg, "1a705e7119c8")
 
     engine = create_engine(chat_db_url)
     try:

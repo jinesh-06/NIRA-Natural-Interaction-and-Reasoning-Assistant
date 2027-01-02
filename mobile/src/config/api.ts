@@ -5,6 +5,7 @@ const DEFAULT_LOCALHOST_URL = 'http://127.0.0.1:8000';
 const DEFAULT_API_PREFIX = '/api/v1';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 6000;
+export const CHAT_REQUEST_TIMEOUT_MS = 60000;
 
 export function normalizeBaseUrl(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '');

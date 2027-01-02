@@ -18,6 +18,66 @@ export interface AssistantStatusResponse {
   updated_at: string;
 }
 
+export type ChatMessageRole = 'system' | 'user' | 'assistant';
+
+export interface ChatSessionCreateRequest {
+  title?: string | null;
+}
+
+export interface ChatSessionResponse {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessageCreateRequest {
+  content: string;
+  model?: string | null;
+}
+
+export interface ChatMessageResponse {
+  id: string;
+  session_id: string;
+  role: ChatMessageRole;
+  content: string;
+  created_at: string;
+}
+
+export interface ChatTurnResponse {
+  session: ChatSessionResponse;
+  user_message: ChatMessageResponse;
+  assistant_message: ChatMessageResponse;
+  provider: string;
+  model: string;
+  latency_ms: number | null;
+}
+
+export type MemoryCategory =
+  | 'personal'
+  | 'preference'
+  | 'work'
+  | 'location'
+  | 'other';
+
+export interface UserMemoryUpsertRequest {
+  memory_key: string;
+  memory_value: string;
+  category?: MemoryCategory;
+  source_session_id?: string | null;
+}
+
+export interface UserMemoryResponse {
+  id: string;
+  user_id: string;
+  memory_key: string;
+  memory_value: string;
+  category: MemoryCategory;
+  source_session_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ApiErrorDetail {
   code: string;
   message: string;

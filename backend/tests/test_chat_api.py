@@ -280,3 +280,77 @@ def test_send_message_error_cases(
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
         assert messages[0]["content"] == "Keep me for retry"
+
+
+def test_restored_session_preserves_context_and_isolates_sessions(
+    chat_test_context: tuple[FastAPI, InMemoryAssistantState, FakeAIProvider],
+) -> None:
+    """Verify reopening a session restores its AI context without cross-session leakage."""
+    app, _, provider = chat_test_context
+    with TestClient(app) as client:
+        session_a = client.post(
+            "/api/v1/chat/sessions", json={"title": "Alex intro"}
+        ).json()["id"]
+
+        provider.reply = "Nice to meet you, Alex."
+        turn_a1 = client.post(
+            f"/api/v1/chat/sessions/{session_a}/messages",
+            json={"content": "My name is Alex. Remember my name."},
+            headers={"X-NIRA-User-ID": "user-a"},
+        )
+        assert turn_a1.status_code == 201
+
+        # Create a separate session B for a different user and confirm zero leakage
+        session_b = client.post(
+            "/api/v1/chat/sessions", json={"title": "Other chat"}
+        ).json()["id"]
+        provider.reply = "I do not know your name yet."
+        turn_b1 = client.post(
+            f"/api/v1/chat/sessions/{session_b}/messages",
+            json={"content": "What is my name?"},
+            headers={"X-NIRA-User-ID": "user-b"},
+        )
+        assert turn_b1.status_code == 201
+
+        session_b_prompt = provider.calls[-1]
+        assert [(str(m.role), m.content) for m in session_b_prompt[1:]] == [
+            ("user", "What is my name?"),
+        ]
+        assert all("Alex" not in m.content for m in session_b_prompt)
+
+        # Simulate restoring session A from History (fetch messages, then continue)
+        restored_history = client.get(
+            f"/api/v1/chat/sessions/{session_a}/messages?limit=100"
+        )
+        assert restored_history.status_code == 200
+        assert [(m["role"], m["content"]) for m in restored_history.json()] == [
+            ("user", "My name is Alex. Remember my name."),
+            ("assistant", "Nice to meet you, Alex."),
+        ]
+
+        provider.reply = "Your name is Alex."
+        turn_a2 = client.post(
+            f"/api/v1/chat/sessions/{session_a}/messages",
+            json={"content": "What name did I tell you earlier?"},
+            headers={"X-NIRA-User-ID": "user-a"},
+        )
+        assert turn_a2.status_code == 201
+        assert turn_a2.json()["session"]["id"] == session_a
+
+        restored_prompt = provider.calls[-1]
+        assert [(str(m.role), m.content) for m in restored_prompt[1:]] == [
+            ("user", "My name is Alex. Remember my name."),
+            ("assistant", "Nice to meet you, Alex."),
+            ("user", "What name did I tell you earlier?"),
+        ]
+        assert all(m.content != "What is my name?" for m in restored_prompt)
+
+        # Verify session B remains unaffected and session A has all 4 messages chronologically
+        session_a_messages = client.get(
+            f"/api/v1/chat/sessions/{session_a}/messages"
+        ).json()
+        assert len(session_a_messages) == 4
+        assert [m["session_id"] for m in session_a_messages] == [session_a] * 4
+        assert len(
+            client.get(f"/api/v1/chat/sessions/{session_b}/messages").json()
+        ) == 2
